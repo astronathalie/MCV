@@ -16,6 +16,7 @@ from astropy.time import Time
 from photutils.profiles import RadialProfile
 import subprocess
 import warnings
+import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 from astroquery.vizier import Vizier
 warnings.filterwarnings('ignore')
 from astropy.visualization import ZScaleInterval, ImageNormalize

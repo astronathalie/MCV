@@ -223,6 +223,7 @@ def query_catalog(center, radius, catalog, sel_band, bright, faint,
     stars are returned.  Returns a dict of float arrays
     (ra, dec, g, r, i, B, V) or None.
     """
+    import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
     from astroquery.vizier import Vizier
 
     if catalog == 'PS1':

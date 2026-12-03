@@ -11,6 +11,7 @@ from astroquery.sdss import SDSS
 from astropy import units as u
 from astropy.table import Table, QTable
 from astropy.coordinates import SkyCoord
+import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 from astroquery.vizier import Vizier
 from astropy.coordinates import Angle
 from astropy.stats import sigma_clipped_stats

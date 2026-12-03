@@ -1,3 +1,4 @@
+import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 from astroquery.gaia import Gaia
