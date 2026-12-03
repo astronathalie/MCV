@@ -252,10 +252,10 @@ class PhotometryPipeline:
                 sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
-                    x, y = float(x), float(y)
                 except Exception:
                     print(f"  → centroid failed for star {i} on image {im}, trying again")
                     x, y = x0, y0
@@ -498,10 +498,10 @@ class PhotometryPipeline:
                 sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
-                    x, y = float(x), float(y)
                 except Exception:
                     print(f"  → centroid failed for star {i} on image {im}, trying again")
                     x, y = x0, y0
@@ -839,10 +839,10 @@ class PhotometryPipeline:
                 sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
-                    x, y = float(x), float(y)
                 except Exception:
                     print(f"  → centroid failed for star {i} on image {im}, trying again")
                     x, y = x0, y0
@@ -1152,10 +1152,10 @@ class PhotometryPipeline:
                 sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
-                    x, y = float(x), float(y)
                 except Exception:
                     print(f"  → centroid failed for star {i} on image {im}, trying again")
                     x, y = x0, y0
