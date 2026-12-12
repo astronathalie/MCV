@@ -14,7 +14,8 @@ Give a list of sources, each with the image (or images) to measure it in:
 
 Each source-image pair gives one row in the results. Magnitudes use the zero
 point already in each image header (ZMAG / ZMAGERR by default, see zmag_key
-and zmagerr_key). Names without RA/Dec are resolved with SIMBAD (CDS, then
+and zmagerr_key). Images without one use the rough generic zero point for
+their filter (GENERIC_ZP; the zp_source column says which was used). Names without RA/Dec are resolved with SIMBAD (CDS, then
 Harvard, then South Africa) and moved to the observation date with the
 SIMBAD proper motion.
 """
@@ -40,8 +41,14 @@ from astropy.visualization import ZScaleInterval, ImageNormalize
 from astropy import coordinates as coord
 from astroquery.simbad import Simbad
 
+# Rough zero points for the RLMT 0.5 m (mag giving 1 e-/s, no airmass correction),
+# used only when an image header has no ZMAG. Estimated from the AB photon flux,
+# ~1400 cm^2 collecting area and ~45% total throughput; good to roughly +/-0.3 mag.
+GENERIC_ZP = {'g': 22.5, 'r': 22.3, 'i': 21.9}
+GENERIC_ZP_ERR = 0.3
+
 RESULT_COLUMNS = ['name', 'file', 'filter', 'Julian_Date', 'BJD_TDB', 'mag', 'mag_error',
-                  'mag_inst', 'mag_inst_error', 'zmag', 'zmag_error', 'flux', 'flux_error',
+                  'mag_inst', 'mag_inst_error', 'zmag', 'zmag_error', 'zp_source', 'flux', 'flux_error',
                   'background', 'x', 'y', 'ra', 'dec', 'fwhm', 'ap_r', 'an_inner', 'an_outer',
                   'exptime', 'gain', 'saturated', 'note']
 
@@ -62,7 +69,9 @@ class PhotometryPipeline:
                  rdnoise: float = 2.8,
                  zmag_key: str = 'ZMAG',
                  zmagerr_key: str = 'ZMAGERR',
-                 sat_limit: float = 60000):
+                 sat_limit: float = 60000,
+                 generic_zp: dict = GENERIC_ZP,
+                 generic_zp_err: float = GENERIC_ZP_ERR):
         self.ap_radius = aperture_radius
         self.an_inner = annulus_inner
         self.an_outer = annulus_outer
@@ -71,11 +80,15 @@ class PhotometryPipeline:
         self.zmag_key = zmag_key
         self.zmagerr_key = zmagerr_key
         self.sat_limit = sat_limit
+        self.generic_zp = generic_zp or {}
+        self.generic_zp_err = generic_zp_err
         self._simbad_cache = {}
         '''The aperture radii are the minimum values; each image uses
         max(aperture_radius, FWHM), max(annulus_inner, 3*FWHM) and
         max(annulus_outer, annulus_inner + 5), as in PhotStars.
         GAIN: if None, each image uses 4*EGAIN from its own header (2x2 binning).
+        generic_zp: {filter: zero point} used when a header has no ZMAG
+        (None or {} = never use a generic zero point).
         '''
 
     def _read_header(self, fname):
@@ -89,6 +102,18 @@ class PhotometryPipeline:
         if self.gain is not None:
             return self.gain
         return 4 * hdr.get('EGAIN', 1)
+
+    @staticmethod
+    def _band(filt):
+        """Header FILTER value -> short band name: "Sloan g'", 'gp', 'g' -> 'g'."""
+        if filt is None:
+            return None
+        b = str(filt).strip().lower()
+        for junk in ('sloan', 'sdss', 'prime', "'", '-', '_', ' '):
+            b = b.replace(junk, '')
+        if len(b) == 2 and b[1] == 'p':
+            b = b[0]
+        return b
 
     def _mid_time(self, hdr):
         """Mid-exposure time as an astropy Time (UTC).
@@ -335,11 +360,19 @@ class PhotometryPipeline:
             mag_inst_err = 1.0857 * error / source_sum
             row.update({'mag_inst': mag_inst, 'mag_inst_error': mag_inst_err})
             zpmag, zpmag_err = hdr.get(self.zmag_key), hdr.get(self.zmagerr_key)
+            zp_source = 'header'
             if zpmag is None or zpmag_err is None:
-                print(f"Zero point ({self.zmag_key}/{self.zmagerr_key}) not found in header of {im}")
-                notes.append(f'no {self.zmag_key}/{self.zmagerr_key} in header')
+                band = self._band(hdr.get('FILTER'))
+                if band in self.generic_zp:
+                    zpmag, zpmag_err = self.generic_zp[band], self.generic_zp_err
+                    zp_source = 'generic'
+                    notes.append('generic zero point (rough)')
+            if zpmag is None or zpmag_err is None:
+                print(f"No zero point for {im}: no {self.zmag_key}/{self.zmagerr_key} in header "
+                      f"and no generic zero point for filter {hdr.get('FILTER')!r}")
+                notes.append(f'no {self.zmag_key} in header and no generic zero point for this filter')
             else:
-                row.update({'zmag': zpmag, 'zmag_error': zpmag_err,
+                row.update({'zmag': zpmag, 'zmag_error': zpmag_err, 'zp_source': zp_source,
                             'mag': mag_inst + zpmag,
                             'mag_error': np.sqrt(mag_inst_err**2 + zpmag_err**2)})
 
