@@ -118,6 +118,62 @@ def band_from_header(header):
     return raw if raw in SDSS_BANDS else None
 
 
+MAST_PS1_URL = "https://catalogs.mast.stsci.edu/api/v0.1/panstarrs/dr2/mean.csv"
+MAST_TIMEOUT = 90           # seconds per try; a slow MAST gives up instead of hanging
+MAST_RADII = (0.15, 0.08)   # deg; cone radii tried in turn (smaller = faster for MAST)
+
+
+def mast_ps1_catalog(region, width, height, mag_column, mag_lo, mag_hi):
+    """Pan-STARRS1 DR2 mean PSF magnitudes from MAST (STScI), for when VizieR
+    gives nothing. Asks MAST only for a small cone around the field centre (a
+    fast lookup; no magnitude cut on their side), then applies the field box and
+    magnitude range here. If MAST times out, tries again with a smaller cone.
+    Returned with the VizieR column names (objID, RAJ2000, DEJ2000, gmag, rmag, ...)."""
+    import requests
+    from astropy.io import ascii
+    band = mag_column[0]                      # 'gmag' -> 'g'
+    psf = {b: f'{b}MeanPSFMag' for b in 'grizy'}
+    columns = ['objID', 'raMean', 'decMean'] + list(dict.fromkeys([psf['g'], psf['r'], psf[band]]))
+    max_radius = 0.5 * np.hypot(width, height)    # no point going beyond the box corners
+    t, last_err = None, None
+    for radius in MAST_RADII:
+        radius = min(radius, max_radius)
+        params = {'ra': region.ra.deg, 'dec': region.dec.deg, 'radius': radius,
+                  'nDetections.gte': 1,
+                  'columns': '[' + ','.join(columns) + ']',
+                  'pagesize': 50000}
+        try:
+            r = requests.get(MAST_PS1_URL, params=params, timeout=(15, MAST_TIMEOUT))
+            r.raise_for_status()
+        except (requests.exceptions.Timeout, requests.exceptions.HTTPError,
+                requests.exceptions.ConnectionError) as e:
+            last_err = e
+            print(f"MAST cone of {radius:.2f} deg failed ({e.__class__.__name__}); trying smaller")
+            continue
+        if not r.text.strip() or r.text.lstrip().startswith('<'):
+            return Table()
+        t = ascii.read(r.text, format='csv')
+        break
+    if t is None:
+        raise last_err
+    if len(t) == 0:
+        return Table()
+    # keep only the box (sky offsets from the centre, as VizieR's width/height) and the mag range
+    stars = SkyCoord(np.asarray(t['raMean'], float) * u.deg, np.asarray(t['decMean'], float) * u.deg)
+    dra, ddec = region.spherical_offsets_to(stars)
+    mag = np.asarray(t[psf[band]], float)
+    keep = ((np.abs(dra.deg) <= width / 2) & (np.abs(ddec.deg) <= height / 2)
+            & (mag > mag_lo) & (mag < mag_hi))
+    t = t[keep]
+    out = Table()
+    out['objID'] = t['objID']
+    out['RAJ2000'] = np.asarray(t['raMean'], float)
+    out['DEJ2000'] = np.asarray(t['decMean'], float)
+    for b in dict.fromkeys(['g', 'r', band]):
+        out[f'{b}mag'] = np.asarray(t[psf[b]], float)
+    return out
+
+
 class SDSS_catalog:
     def __init__(self, PS = False):
         self.PS = PS
@@ -218,6 +274,20 @@ class SDSS_catalog:
 
         return job, PS
 
+    def query_ps1(self, v, region, width, height, mag_column, mag_lo, mag_hi):
+        """Pan-STARRS from VizieR (CDS, then the mirrors); if that gives no stars, from MAST."""
+        result = v.query_region(region, width=width*u.deg, height=height*u.deg, catalog='II/349/ps1')
+        if result is not None and len(result) > 0 and len(result[0]) > 0:
+            return result
+        print("VizieR gave no Pan-STARRS stars, trying MAST (Pan-STARRS DR2)")
+        try:
+            t = mast_ps1_catalog(region, width, height, mag_column, mag_lo, mag_hi)
+        except Exception as e:
+            print(f"MAST Pan-STARRS query failed: {e}")
+            return []
+        print(f"MAST returned {len(t)} Pan-STARRS stars")
+        return [t] if len(t) else []
+
     def get_pan_starrs_catalog(self, wcs, filter, mag_range=(12, 16), num_sources=300, mag_limit=20):
         # Get the bounds of the image in sky coordinates
         ra_min, ra_max, dec_min, dec_max, wrapped = self.get_image_bounds(wcs)
@@ -249,7 +319,7 @@ class SDSS_catalog:
         v = Vizier(columns=['objID', 'RAJ2000', 'DEJ2000', mag_column, 'gmag', 'rmag'], 
                    column_filters={mag_column: f">{mag_max - 2} & <{mag_max}"}, 
                    row_limit=num_sources*100)
-        result = v.query_region(region, width=width*u.deg, height=height*u.deg, catalog='II/349/ps1')
+        result = self.query_ps1(v, region, width, height, mag_column, mag_max - 2, mag_max)
 
         if len(result) == 0 or len(result[0]) == 0:
             print("No sources found in Pan-STARRS catalog.")
@@ -267,7 +337,7 @@ class SDSS_catalog:
             v = Vizier(columns=['objID', 'RAJ2000', 'DEJ2000', mag_column, 'gmag', 'rmag'], 
                        column_filters={mag_column: f">{mag_max - (3 + i)} & <{mag_max}"}, 
                        row_limit=num_sources*100)
-            result = v.query_region(region, width=width*u.deg, height=height*u.deg, catalog='II/349/ps1')
+            result = self.query_ps1(v, region, width, height, mag_column, mag_max - (3 + i), mag_max)
             if len(result) == 0 or len(result[0]) == 0:
                 break   # keep the last non-empty list
             sorted_result = result[0].to_pandas().sort_values(by=[mag_column], ascending=True)
