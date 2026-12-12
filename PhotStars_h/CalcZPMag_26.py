@@ -1,4 +1,5 @@
 import os
+from astropy import wcs
 from astropy.io import fits
 from astropy.wcs import WCS
 import glob
@@ -6,6 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import warnings
 warnings.filterwarnings('ignore')
+import harvard_mirrors  # noqa: F401  (routes SIMBAD/VizieR to the Harvard mirrors)
 from astroquery.sdss import SDSS
 from astropy import units as u
 from astropy.table import Table, QTable
@@ -22,42 +24,33 @@ import math
 from scipy.optimize import curve_fit
 
 class SDSS_catalog:
-    def __init__(self):
+    def __init__(self, PS = False):
+        self.PS = PS
         pass
 
     def get_image_bounds(self, wcs):
-        # Get the bounds of the image in sky coordinates
         naxis1 = wcs.array_shape[1]
         naxis2 = wcs.array_shape[0]
-        
-        # Get all four corners of the image
         corners = [(0, 0), (0, naxis2), (naxis1, 0), (naxis1, naxis2)]
         ra, dec = wcs.all_pix2world(corners, 0).T
-
-        # Get the min and max of the RA and Dec
-        # Handle RA wrapping
-        ra_min, ra_max = min(ra), max(ra)
-
-        # Check if the range spans the 0/360 boundary
-        if ra_max - ra_min > 180:
-            # Normalize RA values to the range 0 to 360
-            ra = [(r + 360) if r < 180 else r for r in ra]
-            ra_min, ra_max = min(ra), max(ra)
-
-        # Return RA bounds in the standard range (0 to 360)     
-        ra_min = ra_min % 360
-        ra_max = ra_max % 360
-        dec_min, dec_max = min(dec), max(dec)
-
-        return ra_min, ra_max, dec_min, dec_max
+        
+        wrapped = (ra.max() - ra.min()) > 180
+        if wrapped:
+            ra = np.where(ra < 180, ra + 360, ra)
+        
+        ra_min, ra_max = float(ra.min()), float(ra.max())
+        dec_min, dec_max = float(dec.min()), float(dec.max())
+        
+        return ra_min, ra_max, dec_min, dec_max, wrapped
 
     def get_catalog(self, wcs, filter, mag_range=(12, 16), num_sources=200, mag_limit=20):
         # Get the bounds of the image in sky coordinates
-        ra_min, ra_max, dec_min, dec_max = self.get_image_bounds(wcs)
+        PS = self.PS
+        ra_min, ra_max, dec_min, dec_max, wrapped = self.get_image_bounds(wcs)
 
         # Get the exposure time
-        self.header = fits.getheader(file)
-        exp_time = self.header['EXPTIME']
+        #self.header = fits.getheader(file)
+        #exp_time = self.header['EXPTIME']
 
         # Get the magnitude range and mag limits
         #if exp_time < 60:
@@ -80,11 +73,22 @@ class SDSS_catalog:
         print(sdss_query)
 
         job = SDSS.query_sql(sdss_query)
-        if args.PS1:
+        # Detect HTML error response masquerading as a table
+        def _is_valid_sdss(t):
+            if t is None:
+                return False
+            expected = {'objID', 'ra', 'dec', 'clean'}
+            return expected.issubset(set(t.colnames))
+
+        if not _is_valid_sdss(job):
+            print("SDSS returned invalid response (likely HTML error page)")
+            job = None
+        
+        if self.PS:
             job = None
         # if the job is not empty but is less than 100 sources, try to get more sources iterate over this loop
         i = 0
-        while job is not None and len(job) < 50 and mag_max < mag_limit:
+        while job is not None and len(job) < 100 and mag_max < mag_limit:
             i  = i + 1
             mag_max = mag_max + 1
             sdss_query = f"""
@@ -96,22 +100,36 @@ class SDSS_catalog:
             """
             print(sdss_query)
             job = SDSS.query_sql(sdss_query)
+            # Detect HTML error response masquerading as a table
+            def _is_valid_sdss(t):
+                if t is None:
+                    return False
+                expected = {'objID', 'ra', 'dec', 'clean'}
+                return expected.issubset(set(t.colnames))
+
+            if not _is_valid_sdss(job):
+                print("SDSS returned invalid response (likely HTML error page)")
+                job = None
+            if mag_max >= mag_limit and num_sources < 1:
+                print("No sources found in SDSS catalog, and mag limit reached.")
+                job = None
 
         if job is None:
+            PS = True
             # If the query fails, try querying Vizer Pan-STARRS instead
             print("SDSS query failed, trying Pan-STARRS")
             job = self.get_pan_starrs_catalog(wcs, filter, mag_range, num_sources=500)
             #print(job)
 
-        return job
+        return job, PS
 
     def get_pan_starrs_catalog(self, wcs, filter, mag_range=(12, 16), num_sources=300, mag_limit=20):
         # Get the bounds of the image in sky coordinates
-        ra_min, ra_max, dec_min, dec_max = self.get_image_bounds(wcs)
+        ra_min, ra_max, dec_min, dec_max, wrapped = self.get_image_bounds(wcs)
         
         # Get the exposure time
-        self.header = fits.getheader(file)
-        exp_time = self.header['EXPTIME']
+        #self.header = fits.getheader(self.image_path)
+        #exp_time = self.header['EXPTIME']
 
         # Get the magnitude range and mag limits
         #if exp_time < 30:
@@ -148,7 +166,7 @@ class SDSS_catalog:
             return None
         i = 0
         # if top_result is not empty but is less than 100 sources, try to get more sources and iterate over this loop
-        while top_result is not None and len(top_result) < 20 and mag_max < mag_limit:
+        while top_result is not None and len(top_result) < 100 and mag_max < mag_limit:
             mag_max = mag_max + 1
             i = i + 1
             v = Vizier(columns=['objID', 'RAJ2000', 'DEJ2000', mag_column, 'gmag', 'rmag'], 
@@ -164,7 +182,7 @@ class SDSS_catalog:
 
 
 class ImageProcessor:
-    def __init__(self, image):
+    def __init__(self, image, PS=False):
         self.image_path = image
         self.data, self.header = fits.getdata(image, header=True)
         self.wcs = WCS(self.header)  # Ensure consistent WCS assignment
@@ -173,7 +191,7 @@ class ImageProcessor:
             print("No valid WCS in header")
             #stop the program
             exit()
-        self.sdss_catalog = SDSS_catalog()
+        self.sdss_catalog = SDSS_catalog(PS=PS)
 
     def find_sources(self):
         mean, median, std = sigma_clipped_stats(self.data, sigma=5.0)
@@ -185,8 +203,8 @@ class ImageProcessor:
                 fwhmval = (float(str(self.header['FWHMH'])) + float(str(self.header['FWHMV']))) / 2
                 print('No FWHM found, using horizontal/vertical average')
             except:
-                print('No FWHM data in header, defaulting to 8px')
-                fwhmval = 8
+                print('No FWHM data in header, defaulting to 15px')
+                fwhmval = 15
 
         daofind = DAOStarFinder(fwhm=fwhmval, threshold=15 * std, exclude_border=True)
         sources = daofind(self.data)
@@ -286,11 +304,13 @@ class ImageProcessor:
 
     def sdss_check(self, filter=None):
         if filter is None:
-            filter = self.header.get('FILTER').lower()
-        catalog = self.sdss_catalog.get_catalog(self.wcs, filter=filter)
+            #filter = self.header.get('FILTER').lower()
+            filter = 'g'
+        catalog, PS = self.sdss_catalog.get_catalog(self.wcs, filter=filter)
         sdss_sources = []
         color = []
 
+        print(catalog.colnames)
         for row in catalog:
             try:
                 ra, dec, mag, clean = row['ra'], row['dec'], row[filter], row['clean']
@@ -302,12 +322,12 @@ class ImageProcessor:
                 sdss_sources.append((ra, dec, mag))
                 color.append(gmag - rmag)
         
-        return sdss_sources, color
+        return sdss_sources, color, PS
 
     def ap_phot_mags(self, pixel_positions):
 
         #Calculate background value for the whole image
-        img_bkg_mean, img_bkg_median, img_bkg_std = sigma_clipped_stats(self.data, sigma=3.0)
+        #img_bkg_mean, img_bkg_median, img_bkg_std = sigma_clipped_stats(self.data, sigma=3.0)
 
         FWHM = float(str(self.header['FWHM']))
 
@@ -324,7 +344,7 @@ class ImageProcessor:
         saturated_sources = []
 
         # Check for pixel-level saturation
-        for i, pos in enumerate(pixel_positions):
+        for i, _ in enumerate(pixel_positions):
             aperture_mask = apertures.to_mask(method='center')[i]  # Get mask for the aperture
             aperture_data = aperture_mask.multiply(self.data)  # Extract aperture pixels
             aperture_pixels = aperture_data[aperture_mask.data > 0]  # Only valid pixels within the mask
@@ -346,11 +366,12 @@ class ImageProcessor:
             sky_mask = sky_annulus.to_mask(method='center')[i]
             sky_data = sky_mask.multiply(self.data)
             sky_data_1d = sky_data[sky_mask.data > 0]
-            mean, median, std = sigma_clipped_stats(sky_data_1d, sigma=3.0)
+            mean, _, _ = sigma_clipped_stats(sky_data_1d, sigma=3.0)
             bkgmean.append(mean)
 
+        # egain = self.header['EGAIN',0.25]
+        # gain = 4*egain
         gain = 1
-        #gain = 4*egain
 
         bkgmean = np.array(bkgmean)
         ap_flux = gain*phot_table['aperture_sum'] - (gain*bkgmean * apertures.area)
@@ -362,13 +383,15 @@ class ImageProcessor:
 
     def zmag_calc(self):
         star_positions = self.find_sources()
-        filter = self.header.get('FILTER').lower()
-        sdss_data, color = self.sdss_check(filter=filter)
+        #filter = self.header.get('FILTER').lower()
+        filter = 'g'
+        sdss_data, color, PS = self.sdss_check(filter=filter)
 
-        try: # From Tonry et al. 2012 https://iopscience.iop.org/article/10.1088/0004-637X/750/2/99#apj425122s5
+        try:
             sdss_positions = np.array([[ra, dec] for ra, dec, mag in sdss_data])
             sdss_mags = np.array([mag for ra, dec, mag in sdss_data])
             color = np.array([c for c in color])
+            # transform from Pan-STARRS to SDSS if PS is True using Tonry et al. 2012 transformations
             if (color.size > 0):
                 if (filter == 'g'):
                     sdss_mags = sdss_mags + 0.014 + 0.162*color
@@ -378,13 +401,33 @@ class ImageProcessor:
                     sdss_mags = sdss_mags - 0.004 + 0.020*color
                 elif (filter == 'z'):
                     sdss_mags = sdss_mags + 0.013 - 0.050*color  
-                elif (filter == 'y'):
-                    sdss_mags = sdss_mags
         except:
             print('No SDSS sources found')
             return 'SDSS Error - no sources found'
 
-        source_positions = self.wcs.all_world2pix(sdss_positions, 0)
+        
+        from astropy.wcs.wcs import NoConvergence
+
+        try:
+            source_positions = self.wcs.all_world2pix(sdss_positions, 0)
+            good = np.ones(len(sdss_positions), dtype=bool)
+        except NoConvergence as e:
+            n = len(sdss_positions)
+            good = np.ones(n, dtype=bool)
+            div = e.divergent
+            if div is not None:
+                if div.dtype == bool:
+                    diverged = np.any(div, axis=1) if div.ndim == 2 else div
+                    good = ~diverged
+                else:
+                    good[div] = False
+            print(f"sdss_positions: {n}, kept={good.sum()}")
+            source_positions = e.best_solution[good]
+            sdss_positions = sdss_positions[good]
+            # Apply the same mask to every parallel array
+            sdss_mags = sdss_mags[good]
+            # and any others — sdss_ids, sdss_errs, sdss_gmag, sdss_rmag, etc.
+        
         #print("Pixel Positions Before Filtering:", source_positions)
         # Filter valid pixel positions
         height, width = self.data.shape
@@ -431,6 +474,8 @@ class ImageProcessor:
         zmaglist = zmaglist[err_mask]
         ap_maglist = ap_maglist[err_mask]
         sdss_maglist = sdss_maglist[err_mask]
+        if len(ap_maglist) < 2 or len(sdss_maglist) < 2:
+            raise ValueError("Not enough points to fit a line")
         fit = np.polyfit(ap_maglist, sdss_maglist, 1)
         p = np.poly1d(fit)
         # calc the error on the fit
@@ -447,7 +492,8 @@ class ImageProcessor:
                         zmaglist_new.append(sdss_maglist[i] - ap_maglist[i])
                         sdss_maglist_new.append(sdss_maglist[i])
                         ap_maglist_new.append(ap_maglist[i])
-
+            if len(ap_maglist) < 2 or len(sdss_maglist) < 2:
+                raise ValueError("Not enough points to fit a line")
             fit = np.polyfit(ap_maglist_new, sdss_maglist_new, 1)
             p = np.poly1d(fit)
             fiterr = np.sqrt(np.sum((p(ap_maglist_new) - sdss_maglist_new)**2) / (len(sdss_maglist_new) - 2))
@@ -463,11 +509,13 @@ class ImageProcessor:
         sdss_maglist = np.array(sdss_maglist_new)
         ap_maglist = ap_maglist[(diff < 2*zmag_std)]
         sdss_maglist = sdss_maglist[(diff < 2*zmag_std)]
+        if len(ap_maglist) < 2 or len(sdss_maglist) < 2:
+            raise ValueError("Not enough points to fit a line")
         fit = np.polyfit(ap_maglist, sdss_maglist, 1)
         p = np.poly1d(fit)
         fiterr = np.sqrt(np.sum((p(ap_maglist) - sdss_maglist)**2) / (len(sdss_maglist) - 2))
 
-        if len(zmaglist_new) < 3:
+        if len(zmaglist_new) < 5:
             print('Not enough sources to calculate ZMAG')
             return 'Not enough sources to calculate ZMAG'
 
@@ -476,24 +524,26 @@ class ImageProcessor:
             plt.plot(ap_maglist, p(ap_maglist))
             plt.xlabel('Instrumental Magnitude')
             plt.ylabel('SDSS Magnitude')
-            plt.title('Instrumental vs. SDSS Magnitudes')
+            plt.title('SDSS vs. Instrumental Magnitudes')
             plt.show()
         
         if args.plotZP:
             plt.scatter(sdss_maglist, zmaglist)
             plt.xlabel('SDSS Magnitude')
             plt.ylabel('ZMAG')
-            plt.title('SDSS vs. ZMAG')
+            plt.title('ZMAG vs. SDSS')
             plt.show()
 
         calc_zmag = round(sum(zmaglist) / float(len(zmaglist)), 3)
+        calc_zmag_err = round(np.std(zmaglist), 3)
         #calc_zmag = round(np.median(zmaglist), 3)
         lin_fit_zmag = round(p[0], 3)
+        lin_fit_zmag_err = round(fiterr, 3)
 
-        return calc_zmag, lin_fit_zmag, sdss_positions
+        return calc_zmag, calc_zmag_err, lin_fit_zmag, lin_fit_zmag_err, sdss_positions
 
     def plot_stars(self, pixel_positions):
-        self.header = fits.getheader(file)
+        self.header = fits.getheader(self.image_path)
         FWHM = float(str(self.header['FWHM']))
         apertures = CircularAperture(pixel_positions, r=FWHM * 2.5)
         #sdss_data, color = self.sdss_check()
@@ -516,31 +566,103 @@ if __name__ == "__main__":
     parser.add_argument("path", type=str, help="Path to the FITS image files to process.")
     parser.add_argument("--plot", action="store_true", help="Display plots of instrumental vs. SDSS magnitudes.")
     parser.add_argument("--show", action="store_true", help="Display plots of detected sources.")
-    parser.add_argument("--write", action="store_true", help="Write the ZPMAG to the FITS header.")
-    parser.add_argument("--plotZP", action="store_true", help="Plot the SDSS magnitude vs the ZPMAG.")
-    parser.add_argument("--PS1", action="store_true", help="Use Pan-STARRS instead of SDSS.")
+    parser.add_argument("--write", action="store_true", help="Write the ZMAG to the FITS header.")
+    parser.add_argument("--plotZP", action="store_true", help="Plot the SDSS magnitude vs the ZMAG.")
+    parser.add_argument("--PS1", action="store_true", default=False, help="Use Pan-STARRS instead of SDSS.")
+    parser.add_argument("--rewrite", action="store_true", help="Rewrite over a previous ZMAG file with the new ZMAG value.")
+    parser.add_argument("--writeAVG", action="store_true", help="Write the average ZMAG to the FITS header.")
+    parser.add_argument("--rewriteAVG", action="store_true", help="Rewrite over a previous ZMAG file with the new average ZMAG value.")
     args = parser.parse_args()
 
     file_dir = os.path.dirname(args.path)
+    print(repr(file_dir), "exists:", os.path.isdir(file_dir))
+    print(os.listdir(file_dir))
+
+    # grab .fts, .fit and .fits
+    files = []
+    for ext in ('fits', 'fit', 'fts'):
+        files.extend(glob.glob(os.path.join(file_dir, f'*.{ext}')))
+
+    #remove duplicates & sort
+    files = sorted(set(files))
     
-    glob_path = os.path.join(file_dir, '*.fts')
+    print("Found files:", files)
 
-    files = glob.glob(glob_path)
-    print(files)
-
-    for file in files:
-        im = fits.open(file)
-        print(f"Calculating ZPMAG for {file}")
-        processor = ImageProcessor(file)
-
-        fwhm_list, fwhm_median = processor.compute_fwhm_pixel_method(processor.find_sources())
-        calc_zmag, lin_fit_zmag, _ = processor.zmag_calc()
-        if args.show:
-            _, _, stars = processor.zmag_calc()
-            processor.plot_stars(stars)
-        if args.write:
+    if args.rewrite:
+        for file in files:
+            im = fits.open(file)
+            print(f"Calculating ZPMAG for {file}")
+            processor = ImageProcessor(file, PS=args.PS1)
+            try:
+                fwhm_list, fwhm_median = processor.compute_fwhm_pixel_method(processor.find_sources())
+                calc_zmag, zmag_err, lin_fit_zmag, fit_err, _ = processor.zmag_calc()
+            except Exception as e:
+                # Make sure the header ZMAG is cleared if an error occurs
+                with fits.open(file, mode="update") as hdul:
+                    hdul[0].header.pop('ZMAG', None)
+                    hdul.flush()
+                print(f"Error calculating ZMAG: {e}")
+                continue
+            if args.show:
+                _, _, _, _, stars = processor.zmag_calc()
+                processor.plot_stars(stars)
             with fits.open(file, mode="update") as hdul:
-                hdul[0].header['ZPMAG'] = lin_fit_zmag
+                hdul[0].header['ZMAG'] = lin_fit_zmag
+                hdul[0].header['ZMAGERR'] = fit_err
 
-        print(f"Average ZMAG: {calc_zmag}")
-        print(f"Linear Fit ZMAG: {lin_fit_zmag}")
+            print(f"Average ZMAG: {calc_zmag} ± {zmag_err}")
+            print(f"Linear Fit ZMAG: {lin_fit_zmag} ± {fit_err}")
+    elif args.rewriteAVG:
+        for file in files:
+            im = fits.open(file)
+            print(f"Calculating ZPMAG for {file}")
+            processor = ImageProcessor(file, PS=args.PS1)
+            try:
+                fwhm_list, fwhm_median = processor.compute_fwhm_pixel_method(processor.find_sources())
+                calc_zmag, zmag_err, lin_fit_zmag, fit_err, _ = processor.zmag_calc()
+            except Exception as e:
+                print(f"Error calculating ZMAG: {e}")
+                with fits.open(file, mode="update") as hdul:
+                    hdul[0].header.pop('ZMAG', None)
+                    hdul.flush()
+                continue
+            if args.show:
+                _, _, _, _, stars = processor.zmag_calc()
+                processor.plot_stars(stars)
+            with fits.open(file, mode="update") as hdul:
+                hdul[0].header['ZMAG'] = calc_zmag
+                hdul[0].header['ZMAGERR'] = zmag_err
+
+            print(f"Average ZMAG: {calc_zmag} ± {zmag_err}")
+            print(f"Linear Fit ZMAG: {lin_fit_zmag} ± {fit_err}")
+    else:
+    # check if the file has ZMAG in the header
+        for file in files:
+            header = fits.getheader(file)
+            if 'ZMAG' in header:
+                print(f"File {file} already has ZMAG in the header.")
+                continue
+            else:
+                im = fits.open(file)
+                print(f"Calculating ZMAG for {file}")
+                processor = ImageProcessor(file, PS=args.PS1)
+
+                fwhm_list, fwhm_median = processor.compute_fwhm_pixel_method(processor.find_sources())
+                calc_zmag, zmag_err, lin_fit_zmag, fit_err, _ = processor.zmag_calc()
+                if args.show:
+                    _, _, _, _, stars = processor.zmag_calc()
+                    processor.plot_stars(stars)
+                if args.write:
+                    with fits.open(file, mode="update") as hdul:
+                        hdul[0].header['ZMAG'] = lin_fit_zmag
+                        hdul[0].header['ZMAGERR'] = fit_err
+                if args.writeAVG:
+                    with fits.open(file, mode="update") as hdul:
+                        hdul[0].header['ZMAG'] = calc_zmag
+                        hdul[0].header['ZMAGERR'] = zmag_err
+
+                print(f"Average ZMAG: {calc_zmag} ± {zmag_err}")
+                print(f"Linear Fit ZMAG: {lin_fit_zmag} ± {fit_err}")
+
+                
+    

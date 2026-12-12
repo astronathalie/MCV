@@ -1,0 +1,6 @@
+#!/bin/bash
+# quickphot: quick photometry of a night's stars from the images in the current folder.
+# Runs quickphot_term.py (next to this file) with your python3. To use a particular
+# Python instead (e.g. a conda environment's), set QUICKPHOT_PYTHON=/path/to/python.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec "${QUICKPHOT_PYTHON:-python3}" "$HERE/quickphot_term.py" "$@"
