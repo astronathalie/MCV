@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""
+quickphot (terminal version): quick absolute photometry of a night's stars.
+
+Go to a folder of reduced images and type
+
+    quickphot
+
+It asks for the date of the observations (YYYY-MM-DD, as in the file names) and
+the stars (comma-separated; press Enter for the MCV list below), finds every
+image of each star from that date in this folder and its subfolders, does the
+photometry, prints the results and saves them to quickphot_<date>.csv here.
+
+You can also give the answers on the command line:
+
+    quickphot 2026-10-03
+    quickphot 2026-10-03 "EQ Cet, AR UMa"
+    quickphot 2026-10-03 "EQ Cet, AR UMa" --out /some/folder/
+
+Uses the photometry in ../photplotlib.py (quickphot): no comparison stars, no
+aperture correction, nothing written to the images; the zero point comes from
+each image's header (ZMAG) or, if it has none, a rough generic one.
+"""
+import argparse
+import datetime
+import os
+import re
+import sys
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# Use quickphot's photometry code (one folder up), so there is only one copy of it
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+# ---- Settings (same as quickphot_preceptors.ipynb) ----
+DEFAULT_STARS = ['EQ Cet', 'FL Cet', 'EU UMa', 'AR UMa', '1RXS_J0528+28', 'ST LMi', 'YY Sex',
+                 'V379 Vir', 'AP CrB', 'GG Leo', 'AN UMa', 'V519 Ser', 'QQ Vul']
+RDNOISE = 1.7
+GAIN = 1.76          # None = 4*EGAIN from each image header
+AP_R = 15            # minimum aperture and annulus radii (px); each image uses max(these, FWHM-based)
+AN_I = 25
+AN_O = 30
+ZMAG_KEY = 'ZMAG'
+ZMAGERR_KEY = 'ZMAGERR'
+GENERIC_ZP = {'g': 22.5, 'r': 22.3, 'i': 21.9}   # used only when a header has no ZMAG
+GENERIC_ZP_ERR = 0.3
+IMAGE_ENDINGS = ('.fts.fz', '.fits.fz', '.fit.fz', '.fts', '.fits', '.fit')
+
+SHOW_COLUMNS = ['name', 'filter', 'Julian_Date', 'mag', 'mag_error', 'zp_source', 'note']
+
+
+def ask_date(given=None):
+    while True:
+        text = given if given is not None else input('Date of observation (YYYY-MM-DD): ').strip()
+        given = None
+        try:
+            datetime.date.fromisoformat(text)
+            return text
+        except ValueError:
+            print(f"  '{text}' isn't a date like 2026-10-03, try again")
+
+
+def ask_stars(given=None):
+    text = given if given is not None else input(
+        'Stars, comma-separated (press Enter for the MCV list): ').strip()
+    if not text:
+        print('  Using the MCV list: ' + ', '.join(DEFAULT_STARS))
+        return list(DEFAULT_STARS)
+    return [s.strip() for s in text.split(',') if s.strip()]
+
+
+def find_images(folder, date):
+    """All images in folder and its subfolders whose name contains the date."""
+    found = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for f in files:
+            if f.lower().endswith(IMAGE_ENDINGS) and date in f:
+                found.append(os.path.join(root, f))
+    return sorted(found)
+
+
+def images_of(star, images):
+    """Images whose file name contains the star's name (spaces as _ , any case)."""
+    key = re.sub(r'\s+', '_', star.strip()).lower()
+    return [im for im in images if key in os.path.basename(im).lower()]
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Quick absolute photometry of a night\'s stars, from the images in this folder.')
+    parser.add_argument('date', nargs='?', help='date of the observations, YYYY-MM-DD (as in the file names)')
+    parser.add_argument('stars', nargs='?', help='comma-separated star names, e.g. "EQ Cet, AR UMa"')
+    parser.add_argument('--out', default='.', help='folder for the results CSV (default: this folder)')
+    args = parser.parse_args()
+
+    folder = os.getcwd()
+    print(f'quickphot in {folder}')
+    date = ask_date(args.date)
+    stars = ask_stars(args.stars)
+
+    images = find_images(folder, date)
+    sources, missing = [], []
+    for star in stars:
+        ims = images_of(star, images)
+        if ims:
+            print(f'  {star}: {len(ims)} image(s)')
+            sources += [(star, im) for im in ims]
+        else:
+            missing.append(star)
+    if missing:
+        print('  No images from ' + date + ' for: ' + ', '.join(missing))
+    if not sources:
+        print(f'Nothing to do: no images of these stars with {date} in the file name here.')
+        return 1
+
+    print('\nDoing the photometry...')
+    from photplotlib import PhotometryPipeline   # imported here so the questions come up quickly
+    pipe = PhotometryPipeline(aperture_radius=AP_R, annulus_inner=AN_I, annulus_outer=AN_O,
+                              gain=GAIN, rdnoise=RDNOISE, zmag_key=ZMAG_KEY, zmagerr_key=ZMAGERR_KEY,
+                              generic_zp=GENERIC_ZP, generic_zp_err=GENERIC_ZP_ERR)
+    out_csv = os.path.abspath(os.path.join(os.path.expanduser(args.out), f'quickphot_{date}.csv'))
+    results = pipe.run(sources, save=out_csv)
+
+    cols = [c for c in SHOW_COLUMNS if c in results.columns]
+    table = results[cols].copy()
+    for c, fmt in (('mag', '{:.3f}'), ('mag_error', '{:.3f}'), ('Julian_Date', '{:.5f}')):
+        if c in table:
+            table[c] = table[c].map(lambda v: fmt.format(v) if v == v else '')
+    print('\n' + table.fillna('').to_string(index=False))
+    if 'zp_source' in results and (results['zp_source'] == 'generic').any():
+        print('\n(zp_source = generic: no ZMAG in the header, rough zero point, good to ~0.3 mag)')
+    print(f'\n{len(results)} row(s) in {out_csv}')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print('\nStopped.')
+        sys.exit(1)
