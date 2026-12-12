@@ -10,6 +10,9 @@ from astropy import units as u
 from astropy.wcs import WCS
 import pandas as pd
 import os
+import shutil
+import tempfile
+import weakref
 import shlex
 import glob
 from astropy.time import Time
@@ -31,6 +34,21 @@ import array
 from astroquery.jplhorizons import Horizons
 from astroquery.simbad import Simbad
 from datetime import datetime
+
+def update_image_header(path, cards):
+    """Set header keywords in place without recompressing the pixels (the same
+    approach as CalcZPMag_Nitro.update_image_header).
+
+    For .fz files this edits the compressed table's header directly, so the
+    image is never decompressed and recompressed. Writes to the header that
+    PhotometryPipeline._read_header reads: extension 1 if the file has one,
+    otherwise the primary header.
+    cards: {keyword: value} or {keyword: (value, comment)}"""
+    with fits.open(path, mode='update', disable_image_compression=True) as hdul:
+        hdr = hdul[1].header if len(hdul) > 1 else hdul[0].header
+        for key, value in cards.items():
+            hdr[key] = value
+
 
 ###################################
 ### Photometry Performing Class ###
@@ -73,6 +91,44 @@ class PhotometryPipeline:
         The gain and rdnoise are set to correct values (MAY 2025 RLMT) but can be changed if needed
         GAIN will read from the header if set to None, this is currently set to use 4*egain due to binning
         '''
+        # Decompressed copies of .fz images, kept on disk for the life of this pipeline (see _get_data)
+        self._cache_dir = None
+        self._cache = {}
+
+    def _get_data(self, fname):
+        """Image pixels, as fits.getdata(fname).
+
+        Compressed (.fz) images are slow to decompress and every image is read
+        several times per run (perform_var_fwhm_phot, calc_ap_ratio's two passes,
+        find_mags). So the first read of a .fz image saves the decompressed pixels
+        as a .npy file in a temporary folder, and later reads load that instead.
+        The folder is deleted when this pipeline object is deleted (or replaced,
+        or the kernel restarts) or when you call clear_cache(). Plain FITS files
+        are read directly. Budget ~4 bytes x pixels of temporary disk per .fz image
+        (~64 MB for 4096x4096)."""
+        if not str(fname).lower().endswith('.fz'):
+            return fits.getdata(fname)
+        key = os.path.abspath(fname)
+        cached = self._cache.get(key)
+        if cached is not None and os.path.exists(cached):
+            return np.load(cached, mmap_mode='r')
+        data = fits.getdata(fname)
+        if self._cache_dir is None:
+            self._cache_dir = tempfile.mkdtemp(prefix='photstars_cache_')
+            weakref.finalize(self, shutil.rmtree, self._cache_dir, ignore_errors=True)
+            print(f'Keeping decompressed copies of .fz images in {self._cache_dir} '
+                  f'(deleted when this pipeline is deleted, or call pipe.clear_cache())')
+        path = os.path.join(self._cache_dir, f'{len(self._cache):06d}.npy')
+        np.save(path, data)
+        self._cache[key] = path
+        return data
+
+    def clear_cache(self):
+        """Delete the temporary decompressed copies of .fz images."""
+        if self._cache_dir is not None:
+            shutil.rmtree(self._cache_dir, ignore_errors=True)
+        self._cache_dir = None
+        self._cache = {}
 
     def _load_images(self, filt):
         path = self.file_dir + '/'
@@ -183,7 +239,7 @@ class PhotometryPipeline:
                 print('Target RA:', ra)
                 print('Target Dec:', dec)
                 coords = [(ra, dec)] + [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-            data = fits.getdata(im)
+            data = self._get_data(im)
             wcs = WCS(hdr)
             xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
             if save_ref_star_coords:
@@ -249,11 +305,15 @@ class PhotometryPipeline:
                     print('Background is too high, recentering')
                     an = CircularAnnulus((x, y), r_in= an_i + 10, r_out=an_o + 10)
                     bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
+                    # Background-subtract only a cutout around the star (it just has to hold the
+                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
+                    cx0 = max(int(round(float(x))) - 30, 0)
+                    cy0 = max(int(round(float(y))) - 30, 0)
+                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
+                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
                 except Exception:
@@ -449,7 +509,7 @@ class PhotometryPipeline:
         # Convert the star list from pixel coordinates to RA/Dec coordinates
         # Initialize a list to store results for all files
         for im in images:
-            data = fits.getdata(im)
+            data = self._get_data(im)
             hdr = self._read_header(im)
             wcs = WCS(hdr)
             xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
@@ -495,11 +555,15 @@ class PhotometryPipeline:
                     print("Backround is higher than the star, recentering")
                     an = CircularAnnulus((x, y), r_in=annulus_inner_radius+10, r_out=annulus_outer_radius+10)
                     bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
+                    # Background-subtract only a cutout around the star (it just has to hold the
+                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
+                    cx0 = max(int(round(float(x))) - 30, 0)
+                    cy0 = max(int(round(float(y))) - 30, 0)
+                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
+                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
                 except Exception:
@@ -624,14 +688,15 @@ class PhotometryPipeline:
 
 
 
-    def find_fwhm(self, image, positions, size=30):
+    def find_fwhm(self, image, positions, size=30, data=None):
         """
         Computes approximate FWHM of stars by:
         1) subtracting a clipped background
         2) building a 1-D radial profile in a few bins
         3) finding the radius where profile crosses half-max
         """
-        data = fits.getdata(image).astype(float)
+        # data: the image's pixels if the caller already has them (saves reading the file again)
+        data = (self._get_data(image) if data is None else data).astype(float)
         fwhm_list = []
         # make a sensible set of annular radii
         # (you only need one bin per pixel)
@@ -749,7 +814,7 @@ class PhotometryPipeline:
                 print('Target RA:', ra)
                 print('Target Dec:', dec)
                 coords = [(ra, dec)] + [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-            data = fits.getdata(im)
+            data = self._get_data(im)
             wcs = WCS(hdr)
             xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
             if save_ref_star_coords:
@@ -758,7 +823,7 @@ class PhotometryPipeline:
                 star_list_saving.to_csv(self.file_dir + '/' + title + '_ref_star_coords.csv', index=False)
                 print('Saving reference star coordinates to', title + '_ref_star_coords.csv')
 
-            fwhm = self.find_fwhm(im, positions = xy, size = 30)
+            fwhm = self.find_fwhm(im, positions = xy, size = 30, data = data)
             medianfwhm = np.median(fwhm)
 
             aperture_radius = max(self.ap_radius, medianfwhm)  # Radius of the aperture
@@ -776,19 +841,11 @@ class PhotometryPipeline:
 
             # Write aperture and annulus parameters to the header
 
-            try:
-              with fits.open(im, mode='update') as hdul:
-                  hdr = hdul[1].header
-                  hdr['AP_R']   = (aperture_radius,         'Variable FWHM aperture radius')
-                  hdr['AN_R1']  = (annulus_inner_radius,    'Variable FWHM annulus inner radius')
-                  hdr['AN_R2']  = (annulus_outer_radius,    'Variable FWHM annulus outer radius')
-            except:
-              with fits.open(im, mode='update') as hdul:
-                  hdr = hdul[0].header
-                  hdr['AP_R']   = (aperture_radius,         'Variable FWHM aperture radius')
-                  hdr['AN_R1']  = (annulus_inner_radius,    'Variable FWHM annulus inner radius')
-                  hdr['AN_R2']  = (annulus_outer_radius,    'Variable FWHM annulus outer radius')
-            #    hdul.flush()   # writes your changes back to `im` in place
+            update_image_header(im, {
+                'AP_R':  (aperture_radius,      'Variable FWHM aperture radius'),
+                'AN_R1': (annulus_inner_radius, 'Variable FWHM annulus inner radius'),
+                'AN_R2': (annulus_outer_radius, 'Variable FWHM annulus outer radius'),
+            })
 
             file_results = {'file': im, 'Julian_Date': (jd)}
 
@@ -836,11 +893,15 @@ class PhotometryPipeline:
                     print("Backround is higher than the star, recentering")
                     an = CircularAnnulus((x, y), r_in=annulus_inner_radius+10, r_out=annulus_outer_radius+10)
                     bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
+                    # Background-subtract only a cutout around the star (it just has to hold the
+                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
+                    cx0 = max(int(round(float(x))) - 30, 0)
+                    cy0 = max(int(round(float(y))) - 30, 0)
+                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
+                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
                 except Exception:
@@ -1004,42 +1065,20 @@ class PhotometryPipeline:
         if mean:
             df['mean_ratio'] = df[ratio_cols].mean(axis=1)
             df['mean_error'] = df[ratio_cols].std(axis=1)
-            try:
-              for fn, scale in zip(df['file'], df['mean_ratio']):
-                  fits.setval(fn, ext=1, keyword='SCALE', value=scale,
-                              comment='Photometric scale factor')
-            except Exception:
-              for fn, scale in zip(df['file'], df['mean_ratio']):
-                  fits.setval(fn, ext=0, keyword='SCALE', value=scale,
-                              comment='Photometric scale factor')
-            try:
-              for fn, err in zip(df['file'], df['mean_error']):
-                  fits.setval(fn, ext=1, keyword='SC_ERR', value=err,
-                              comment='Scale error (std of ratios)')
-            except Exception:
-              for fn, err in zip(df['file'], df['mean_error']):
-                  fits.setval(fn, ext=0, keyword='SC_ERR', value=err,
-                              comment='Scale error (std of ratios)')
+            for fn, scale, err in zip(df['file'], df['mean_ratio'], df['mean_error']):
+                update_image_header(fn, {
+                    'SCALE':  (scale, 'Photometric scale factor'),
+                    'SC_ERR': (err,   'Scale error (std of ratios)'),
+                })
 
         if median:
             df['median_ratio'] = df[ratio_cols].median(axis=1)
             df['median_error'] = df[ratio_cols].std(axis=1)
-            try:
-              for fn, scale in zip(df['file'], df['median_ratio']):
-                  fits.setval(fn, ext=1, keyword='SCALE', value=scale,
-                              comment='Photometric scale factor')
-            except Exception:
-              for fn, scale in zip(df['file'], df['median_ratio']):
-                  fits.setval(fn, ext=0, keyword='SCALE', value=scale,
-                              comment='Photometric scale factor')
-            try:
-              for fn, err in zip(df['file'], df['median_error']):
-                  fits.setval(fn, ext=1, keyword='SC_ERR', value=err,
-                              comment='Scale error (std of ratios)')
-            except Exception:
-              for fn, err in zip(df['file'], df['median_error']):
-                  fits.setval(fn, ext=0, keyword='SC_ERR', value=err,
-                              comment='Scale error (std of ratios)')
+            for fn, scale, err in zip(df['file'], df['median_ratio'], df['median_error']):
+                update_image_header(fn, {
+                    'SCALE':  (scale, 'Photometric scale factor'),
+                    'SC_ERR': (err,   'Scale error (std of ratios)'),
+                })
 
         return df
 
@@ -1087,7 +1126,7 @@ class PhotometryPipeline:
         coords = [(ra, dec)] + coords
         all_results = []
         for im in images:
-            data = fits.getdata(im)
+            data = self._get_data(im)
             hdr = self._read_header(im)
             wcs = WCS(hdr)
             xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
@@ -1149,11 +1188,15 @@ class PhotometryPipeline:
                     print("Backround too high, recentroiding")
                     an = CircularAnnulus((x, y), r_in=an_i+10, r_out=an_o+10)
                     bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                sub = data - bkg_stats.median
                 x0, y0 = x, y
                 try:
-                    xc, yc = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]), float(np.ravel(yc)[0])
+                    # Background-subtract only a cutout around the star (it just has to hold the
+                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
+                    cx0 = max(int(round(float(x))) - 30, 0)
+                    cy0 = max(int(round(float(y))) - 30, 0)
+                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
+                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
+                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
                     if np.isnan(x) or np.isnan(y):
                         raise ValueError
                 except Exception:
