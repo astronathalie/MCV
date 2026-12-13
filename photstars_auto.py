@@ -329,7 +329,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         print(f'  night {n}: {len(fs)} images ({counts})')
 
     # Target position (also used to check the reference image has the star on it)
-    src, target_ra, target_dec = cc.find_target(star)
+    src, target_ra, target_dec = cc.find_target(star, obstime=nights[0])   # proper motion to the night observed
     phased = bool(period) and phase_zero is not None
     plots = _Plots(show_plots)
     done = []

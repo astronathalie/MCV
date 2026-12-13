@@ -33,6 +33,34 @@ from astroquery.jplhorizons import Horizons
 from astroquery.simbad import Simbad
 from datetime import datetime
 
+
+def _pm(result, key):
+    """Proper motion from a SIMBAD row in mas/yr; 0 where SIMBAD has none (a masked or
+    missing value would otherwise turn the whole position into NaN)."""
+    try:
+        v = result[key][0]
+        if np.ma.is_masked(v) or not np.isfinite(float(v)):
+            return 0.0
+        return float(v)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _image_time(path):
+    """When the image was taken (UT, else DATE-OBS, from its header); None if neither."""
+    for ext in (0, 1):
+        try:
+            hdr = fits.getheader(path, ext=ext)
+        except Exception:
+            continue
+        for key in ('UT', 'DATE-OBS'):
+            if key in hdr:
+                try:
+                    return Time(hdr[key], scale='utc')
+                except Exception:
+                    pass
+    return None
+
 def get_target_coordinates(TARGET_NAME, REFERENCE_IMAGE, non_sid=False, non_sid_id=None, non_sid_loc=None):
     """
     Get the RA and Dec coordinates of the target.
@@ -56,13 +84,14 @@ def get_target_coordinates(TARGET_NAME, REFERENCE_IMAGE, non_sid=False, non_sid_
             ra=result['ra'][0],
             dec=result['dec'][0],
             unit=(u.deg, u.deg),
-            pm_ra_cosdec=result['pmra'][0]*u.mas/u.yr,
-            pm_dec=result['pmdec'][0]*u.mas/u.yr,
+            pm_ra_cosdec=_pm(result, 'pmra')*u.mas/u.yr,
+            pm_dec=_pm(result, 'pmdec')*u.mas/u.yr,
             obstime=Time('J2000.0'),
             frame='icrs'
         )
 
-        current = src.apply_space_motion(new_obstime=Time('2026-04-10'))
+        # proper motion up to when the reference image was taken (now, if its header has no date)
+        current = src.apply_space_motion(new_obstime=_image_time(REFERENCE_IMAGE) or Time.now())
         target_ra = current.ra.deg
         target_dec = current.dec.deg
         print(target_ra)
@@ -106,6 +135,7 @@ def get_target_coordinates(TARGET_NAME, REFERENCE_IMAGE, non_sid=False, non_sid_
 
     result = Vizier.query_region(src, radius=radius, catalog=catalog)
 
+    vars, vsx_table = [], []          # stays empty when VSX has no variables here
     if result:
         vsx_table = result[0]
         print(f"Found {len(vsx_table)} variable stars within {radius.to(u.arcmin)} of {TARGET_NAME}")

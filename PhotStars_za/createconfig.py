@@ -13,17 +13,32 @@ import numpy as np
 import configparser
 
 
-def find_target(TARGET):
+def _pm(result, key):
+    """Proper motion from a SIMBAD row in mas/yr; 0 where SIMBAD has none (a masked or
+    missing value would otherwise turn the whole position into NaN)."""
+    try:
+        v = result[key][0]
+        if np.ma.is_masked(v) or not np.isfinite(float(v)):
+            return 0.0
+        return float(v)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def find_target(TARGET, obstime=None):
+    """SIMBAD position of TARGET, moved by its proper motion to obstime (the date of the
+    observations: a Time or anything Time() reads, e.g. '2026-11-29'; default: now)."""
     Simbad.add_votable_fields('pmra', 'pmdec')
     result = Simbad.query_object(TARGET)
     src = SkyCoord(
         ra=result['ra'][0], dec=result['dec'][0],
         unit=(u.deg, u.deg),
-        pm_ra_cosdec=result['pmra'][0]*u.mas/u.yr,
-        pm_dec=result['pmdec'][0]*u.mas/u.yr,
+        pm_ra_cosdec=_pm(result, 'pmra')*u.mas/u.yr,
+        pm_dec=_pm(result, 'pmdec')*u.mas/u.yr,
         obstime=Time('J2000.0'), frame='icrs'
     )
-    current = src.apply_space_motion(new_obstime=Time('2026-04-11'))
+    when = Time.now() if obstime is None else Time(obstime)
+    current = src.apply_space_motion(new_obstime=when)
     target_ra = current.ra.deg
     target_dec = current.dec.deg
     print(f"Target: {TARGET} ({target_ra:.5f}, {target_dec:.5f})")
