@@ -401,9 +401,12 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
 
             # Transparency of every frame (from this pass on all frames), and the cloud plot
             allf = pd.read_csv(results_csv)
-            tr, _, _ = cp.cloud_numbers(allf)
+            # exposure times from the headers, so transparency is flux per second
+            exptimes = {f['path']: float(_header(f['path']).get('EXPTIME', np.nan)) for f in fs if f['filter'] == b}
+            allf['exptime'] = allf['file'].map(exptimes)
+            tr, _, _ = cp.cloud_numbers(allf, exptime=None if allf['exptime'].isna().any() else allf['exptime'])
             keep = (tr >= trans) if trans is not None else pd.Series(True, index=allf.index)
-            pd.DataFrame({'file': allf['file'], 'Julian_Date': allf['Julian_Date'],
+            pd.DataFrame({'file': allf['file'], 'Julian_Date': allf['Julian_Date'], 'exptime': allf['exptime'],
                           'transparency': tr.round(4), 'used': keep.astype(int)}).to_csv(
                 os.path.join(outdir, f'{title}_transparency_{b}.csv'), index=False)
             all_csv = os.path.join(outdir, f'{title}Results_{b}_allframes.csv')

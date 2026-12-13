@@ -23,6 +23,11 @@ Python / notebook:
     from cloudphot import cloud_plot
     cloud_plot('PB_7412_2026-11-29Results_g.csv', show=True)
 
+Fluxes are compared per second of exposure, so frames with different exposure
+times are handled. The exposure times come from an 'exptime' column if the CSV
+has one, otherwise from the EXPTIME header of each frame (the CSV's 'file'
+column); if neither is available, equal exposures are assumed (and it says so).
+
 Works with the Results_<filter>.csv files PhotStars writes (perform_phot /
 perform_var_fwhm_phot); the plot is saved next to the CSV as
 <name>_cloud_diagnostic.png unless --out says otherwise.
@@ -60,15 +65,56 @@ def _title_from_name(path):
     return star.replace('_', ' ').strip(), date, filt
 
 
-def cloud_numbers(df, clear_fraction=CLEAR_FRACTION):
-    """Transparency, sky and comparison-star scatter for each frame."""
+def exposure_times(df, quiet=False):
+    """Exposure time of each frame: the 'exptime' column if there is one, else
+    EXPTIME from each frame's header. None if they can't all be found."""
+    if 'exptime' in df:
+        return pd.to_numeric(df['exptime'], errors='coerce')
+    if 'file' not in df:
+        if not quiet:
+            print('  (no exposure times in the CSV: assuming equal exposures)')
+        return None
+    from astropy.io import fits
+    times = []
+    for f in df['file']:
+        try:
+            with fits.open(f) as hdul:
+                h = next((h.header for h in hdul if 'EXPTIME' in h.header), None)
+            times.append(float(h['EXPTIME']) if h is not None else np.nan)
+        except Exception:
+            times.append(np.nan)
+    times = pd.Series(times, index=df.index)
+    if times.isna().any():
+        if not quiet:
+            print(f'  (could not read EXPTIME for {int(times.isna().sum())} of {len(times)} frames: '
+                  f'assuming equal exposures)')
+        return None
+    return times
+
+
+def cloud_numbers(df, clear_fraction=CLEAR_FRACTION, exptime='auto'):
+    """Transparency, sky and comparison-star scatter for each frame.
+    Transparency uses flux per second; exptime: 'auto' (find it, see
+    exposure_times), a sequence of times, or None (assume equal exposures)."""
     nums = _comp_numbers(df)
     flux = df[[f'star_{i}_flux' for i in nums]].sum(axis=1)
+    if isinstance(exptime, str) and exptime == 'auto':
+        exptime = exposure_times(df)
+    if exptime is not None:
+        exptime = pd.Series(np.asarray(exptime, dtype=float), index=df.index)
+        if exptime.nunique() > 1:
+            print(f'  exposure times vary ({exptime.min():g}-{exptime.max():g} s): '
+                  f'comparing flux per second')
+        flux = flux / exptime
     n_clear = max(3, int(round(clear_fraction * len(df))))
     clear = flux.nlargest(n_clear).index
     transparency = flux / flux.loc[clear].median()
     bkg = [c for c in df.columns if c.endswith('_background')]
     sky = df[bkg].median(axis=1) if bkg else pd.Series(np.nan, index=df.index)
+    sky.attrs['per_second'] = False
+    if exptime is not None and exptime.nunique() > 1:
+        sky = sky / exptime            # sky per second too, so mixed exposures line up
+        sky.attrs['per_second'] = True
     if all(f'star_{i}_relflux' in df for i in nums):
         rel = df[[f'star_{i}_relflux' for i in nums]]
     else:
@@ -108,7 +154,7 @@ def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CL
     ax[0].axhline(threshold, ls=':', c='r')
     ax[0].set_ylabel('Comparison-star\nflux (transparency)')
     ax[1].plot(ut, sky, 'o-', ms=3, color='tab:blue')
-    ax[1].set_ylabel('Sky background\n(ADU)')
+    ax[1].set_ylabel('Sky background\n(ADU/s)' if sky.attrs.get('per_second') else 'Sky background\n(ADU)')
     ax[2].plot(ut, scatter, 'o-', ms=3, color='tab:orange')
     ax[2].set_ylabel('Comparison-star\nscatter (%)')
     if target:
