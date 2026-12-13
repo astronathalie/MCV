@@ -8,11 +8,20 @@ Import this module before running any SIMBAD/VizieR query:
 
     import mirror_fallback  # noqa: F401
 
-Each query starts over at CDS. If CDS is down, every query waits for the
-CDS timeout before it moves on to Harvard.
+Once a server fails and another one works, the rest of the session goes straight
+to the one that worked (it still falls back if that one fails later), so a CDS
+outage costs one timeout per session, not one per query. A query that comes back
+empty from EVERY server (e.g. no known variables in the field) is a real answer
+and doesn't move you off a server.
+
+To start at a particular server (e.g. you know CDS is down):
+    terminal:  PHOTSTARS_MIRROR=harvard photstars ...      (cds, harvard or za)
+    notebook:  import mirror_fallback; mirror_fallback.use_mirror('harvard')
+mirror_fallback.use_mirror('cds') goes back to the normal order.
 """
 import functools
 import inspect
+import os
 
 import requests
 from astroquery.simbad import conf as _simbad_conf, Simbad as _Simbad
@@ -29,6 +38,26 @@ try:
 except ImportError:
     pass
 SERVER_ERRORS = tuple(_errors)
+
+# Which server each service starts at (index into its list); moved when one fails
+# and another works, or by use_mirror / PHOTSTARS_MIRROR.
+_start = {"SIMBAD": 0, "VizieR": 0}
+_MIRROR_NAMES = {"cds": 0, "harvard": 1, "cfa": 1, "h": 1, "za": 2, "idia": 2, "southafrica": 2}
+
+
+def use_mirror(name):
+    """Start every SIMBAD and VizieR query at this server: 'cds', 'harvard' or 'za'
+    (the others are still tried if it fails)."""
+    key = str(name).strip().lower().replace(" ", "").replace("_", "")
+    if key not in _MIRROR_NAMES:
+        raise ValueError(f"unknown mirror {name!r}; use 'cds', 'harvard' or 'za'")
+    for service in _start:
+        _start[service] = _MIRROR_NAMES[key]
+    if "_Simbad" in globals():
+        _set_simbad(_Simbad, SIMBAD_SERVERS[_start["SIMBAD"]])
+        _set_vizier(_Vizier, VIZIER_SERVERS[_start["VizieR"]])
+    print(f"[mirror_fallback] starting at {SIMBAD_SERVERS[_start['SIMBAD']]} and "
+          f"{VIZIER_SERVERS[_start['VizieR']]}")
 
 
 def _set_simbad(obj, server):
@@ -61,13 +90,17 @@ def _with_fallback(func, servers, set_server, name, none_is_failure=False):
         if getattr(self, "_fallback_running", False):
             return func(self, *args, **kwargs)
         self._fallback_running = True
+        first = _start[name]
+        order = [first] + [k for k in range(len(servers)) if k != first]
         try:
-            for i, server in enumerate(servers):
+            for n, k in enumerate(order):
+                server = servers[k]
+                last = n == len(order) - 1
                 set_server(self, server)
                 try:
                     result = func(self, *args, **kwargs)
                 except SERVER_ERRORS as err:
-                    if i == len(servers) - 1:
+                    if last:
                         raise
                     reason = type(err).__name__
                 else:
@@ -75,14 +108,21 @@ def _with_fallback(func, servers, set_server, name, none_is_failure=False):
                     # back something that isn't a table, e.g. an HTML error page, and a
                     # struggling server can also answer with no rows. Both count as a
                     # failure so the next mirror is tried; the last server's answer is
-                    # returned as is.
-                    if not (none_is_failure and _empty(result)) or i == len(servers) - 1:
+                    # returned as is (and then nothing is remembered: if every server
+                    # answered empty, empty is the real answer).
+                    if not (none_is_failure and _empty(result)):
+                        if k != _start[name]:
+                            _start[name] = k
+                            print(f"[mirror_fallback] {name}: using {server} for the rest of this "
+                                  f"session (use_mirror('cds') to go back)")
+                        return result
+                    if last:
                         return result
                     reason = "no table in the response" if result is None else "empty result"
                 print(f"[mirror_fallback] {name}: {server} failed "
-                      f"({reason}); trying {servers[i + 1]}")
+                      f"({reason}); trying {servers[order[n + 1]]}")
         finally:
-            set_server(self, servers[0])
+            set_server(self, servers[_start[name]])
             self._fallback_running = False
     return wrapper
 
@@ -113,3 +153,6 @@ _patch(type(_Vizier), VIZIER_SERVERS, _set_vizier, "VizieR",
        extra=("get_catalogs", "find_catalogs"), none_is_failure=True)
 _set_simbad(_Simbad, SIMBAD_SERVERS[0])
 _set_vizier(_Vizier, VIZIER_SERVERS[0])
+
+if os.environ.get("PHOTSTARS_MIRROR", "").strip():
+    use_mirror(os.environ["PHOTSTARS_MIRROR"])

@@ -452,8 +452,9 @@ class PhotometryPipeline:
                 total_var = total_var + results_df[f'star_{i}_error']**2
             total_flux_err = np.sqrt(total_var)
             results_df['comps_used'] = ','.join(str(i) for i in comps)
+            excess = 0.0          # plain sum: the old error bars (photon, sky, read noise only)
         else:
-            total_flux, total_flux_err, used = self._ensemble(results_df, comps, verbose)
+            total_flux, total_flux_err, used, excess = self._ensemble(results_df, comps, verbose)
             results_df['comps_used'] = used
         results_df['total_flux'] = total_flux
 
@@ -464,8 +465,10 @@ class PhotometryPipeline:
         for i in comps:
             results_df[f'star_{i}_relflux'] = results_df[f'star_{i}_flux']/results_df['total_flux']
 
-        #calculate the error on the relative flux
-        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2))
+        #calculate the error on the relative flux (plus the target's own extra scatter, the same
+        # fraction as the comparison stars show beyond photon noise; 0 with the plain sum)
+        results_df['excess_scatter'] = excess
+        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2 + excess**2))
 
         # Normalize the relative flux
         mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
@@ -502,7 +505,11 @@ class PhotometryPipeline:
            others (cosmic ray, satellite, bad pixel) is left out of that frame.
         The ensemble is scaled by the summed median fluxes of the stars used, so
         total_flux has the same size as the old plain sum.
-        Returns total_flux, total_flux_err, and a 'comps_used' string per frame."""
+        5. The extra scatter all the stars show beyond photon noise (flat-field errors,
+           scintillation, sky) is measured on the clearer half of the night and added to
+           the error bars, as a fraction of each star's flux.
+        Returns total_flux, total_flux_err, a 'comps_used' string per frame, and the extra
+        scatter (fraction per star)."""
         F = np.array([df[f'star_{i}_flux'].to_numpy(float) for i in comps])     # (stars, frames)
         jd = df['Julian_Date'].to_numpy(float) if 'Julian_Date' in df else np.arange(len(df), dtype=float)
         tord = np.argsort(jd, kind='stable')     # frames in time order
@@ -662,15 +669,38 @@ class PhotometryPipeline:
                     else:
                         break
 
+        # 5. Extra scatter beyond photon noise (flat-field errors, scintillation, sky-subtraction
+        #    errors), the same fraction for every star: from the TOTAL scatter of the ratios
+        #    between pairs of kept stars on the clearer half of the night (slow flat-field
+        #    wander counts; most cloud patchiness doesn't), minus their photon noise.
+        #    var(i/k) = phot_i + phot_k + 2 x excess, so excess = median over pairs.
+        excess2 = 0.0
+        kidx = np.flatnonzero(keep)
+        if nfr >= self.MIN_FRAMES_FOR_CHECKS and len(kidx) >= 2:
+            ests = []
+            for a_, x in enumerate(kidx):
+                for y in kidx[a_ + 1:]:
+                    with np.errstate(invalid='ignore', divide='ignore'):
+                        r = n[x, clear] / n[y, clear]
+                    v = robust_rms(r / np.nanmedian(r))**2
+                    ph = np.nanmedian(s[x, clear]**2 + s[y, clear]**2)
+                    ests.append((v - ph) / 2)
+            if ests and np.isfinite(np.median(ests)):
+                excess2 = max(0.0, float(np.median(ests)))
+
         # the ensemble, scaled to the summed median fluxes of the stars kept
         ww = np.where(used, w[:, None], 0.0)
         sw = ww.sum(axis=0)
         with np.errstate(invalid='ignore', divide='ignore'):
             ens = np.sum(ww * np.nan_to_num(n), axis=0) / sw
-            ens_err = np.sqrt(np.sum(ww**2 * np.nan_to_num(s)**2, axis=0)) / sw
+            # photon errors, plus each star's extra scatter (fraction excess of its flux)
+            ens_err = np.sqrt(np.sum(ww**2 * (np.nan_to_num(s)**2 + excess2 * np.nan_to_num(n)**2), axis=0)) / sw
         scale = med[keep].sum()
         used_str = [','.join(str(comps[i]) for i in np.flatnonzero(used[:, j])) for j in range(nfr)]
 
+        if verbose and excess2 > 0:
+            print(f"Extra scatter beyond photon noise (flat field, scintillation, sky): "
+                  f"{100 * np.sqrt(excess2):.2f}% per star, included in the error bars")
         if verbose and checks:
             for wmsg in warnings_:
                 print('Comparison stars: WARNING ' + wmsg)
@@ -681,7 +711,7 @@ class PhotometryPipeline:
             if clipped:
                 print('Comparison stars: left out of single frames: ' + ', '.join(
                     f"star {k} on {v} frame{'s' if v > 1 else ''}" for k, v in sorted(clipped.items())))
-        return ens * scale, ens_err * scale, used_str
+        return ens * scale, ens_err * scale, used_str, np.sqrt(excess2)
 
     def _photometry(self, filt, mode,
                     save=True,
