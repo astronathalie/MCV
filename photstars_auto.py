@@ -23,12 +23,16 @@ rerun with --exclude 2,4 (drop those, next best fill in) or --use 0,1,3,5,7
 (exactly those). Numbers belong to one night's reference image, so with several
 nights give --date too. In a notebook: use=[...], exclude=[...], check_only=True.
 
-Clouds: --trans 90 keeps only frames with at least 90% transparency (the
-comparison stars' combined flux relative to the clearest 20% of frames, as in
-cloudphot). Every frame is measured once, the cloudy ones are dropped and the
-photometry is redone on the rest, so nothing downstream sees them. Each filter
-also gets <title>_transparency_<filter>.csv (every frame, used or not) and a
-cloud diagnostic plot, <title>_cloud_<filter>.png. Without --trans every frame is used.
+Clouds: transparency = the comparison stars' combined flux per second relative to
+the clearest 20% of frames, as in cloudphot. By default frames below 50% are
+dropped, and frames at 50-80% and 80-90% are kept but labelled: in the printed
+summary, in a 'cloud' column of the Results CSV, and shaded in the cloud plot,
+<title>_cloud_<filter>.png (its bottom panel is the target's light curve).
+--trans 80 / --trans 90 drops everything below that instead; --trans 0 keeps
+every frame; --plainsum (the old behaviour) also keeps every frame. Dropped frames
+are measured once, then the photometry is redone without them, so nothing
+downstream sees them. Each filter also gets <title>_transparency_<filter>.csv
+(every frame, its transparency, label and whether it was used).
 
 Results go to <folder>/photstars_<star>_<date>/ : the config file, the CSVs,
 the reference-image check plot and the light-curve plots.
@@ -62,6 +66,8 @@ N_STARS = 5            # comparison stars to use (default; n_comp / --ncomp)
 COMBINE = 'robust'     # comparison stars: 'robust' (plain sum that drops/clips misbehaving stars) or 'sum' (--plainsum)
 COMP_RMS_CUT = 3.0     # drop a comparison star that is this many times noisier than the others
 COMP_FRAME_CLIP = 5.0  # leave a star out of a frame where it is this many sigma off
+TRANS_FLOOR = 0.5      # default: drop frames below this transparency (not with --plainsum)
+TRANS_LABELS = (0.8, 0.9)  # default: label (keep) frames below these transparencies
 EDGE_BUFFER = 100
 SAT_LIMIT = 35000
 COMP_AP_R = 8
@@ -268,8 +274,8 @@ def _trans_fraction(trans):
         return None
     t = float(trans)
     t = t / 100 if t > 1 else t
-    if not 0 < t <= 1:
-        raise ValueError(f'trans={trans}: give a transparency like 90 (percent) or 0.9')
+    if not 0 <= t <= 1:
+        raise ValueError(f'trans={trans}: give a transparency like 90 (percent) or 0.9 (0 = keep every frame)')
     return t
 
 
@@ -292,6 +298,8 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
     exclude:    comparison stars to drop, e.g. [2, 4]; the next best fill in
     check_only: stop after the check plot (to look at the candidates before choosing)
     trans:      keep only frames with at least this transparency, e.g. 90 (percent) or 0.9;
+                default (None): drop below 50% (TRANS_FLOOR), label 50-80% and 80-90%;
+                0 = keep every frame. With combine='sum' the default keeps every frame;
                 None = keep every frame
     n_comp:     number of comparison stars (default 5; ignored when `use` lists them)
     show_plots: show figures (notebook); False = only save them (terminal)
@@ -307,6 +315,12 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
 
     folder = os.path.abspath(os.path.expanduser(folder))
     trans = _trans_fraction(trans)
+    # default cut: TRANS_FLOOR, except with the plain sum (the old behaviour: keep everything)
+    trans_default = trans is None
+    if trans_default:
+        trans = TRANS_FLOOR if combine != 'sum' else None
+    if trans is not None and trans <= 0:
+        trans = None                      # --trans 0: keep every frame
     print(f'PhotStars (auto): {star} in {folder}')
     paths = find_star_images(folder, star)
     if not paths:
@@ -410,8 +424,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             results_csv = os.path.join(outdir, f'{title}Results_{b}.csv')
             with plots.capture(None):
                 pipe.perform_var_fwhm_phot(b, save_ref_star_coords=False, display_apertures=False,
-                                           save=True, plot=show_plots and trans is None,
-                                           errorshow=True, title=title)
+                                           save=True, plot=False, errorshow=True, title=title)
 
             # Transparency of every frame (from this pass on all frames), and the cloud plot
             allf = pd.read_csv(results_csv)
@@ -420,32 +433,74 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             allf['exptime'] = allf['file'].map(exptimes)
             tr, _, _ = cp.cloud_numbers(allf, exptime=None if allf['exptime'].isna().any() else allf['exptime'])
             keep = (tr >= trans) if trans is not None else pd.Series(True, index=allf.index)
+            # Labels for the kept frames: from the cut (or 0) up to 80%, and 80-90%
+            lo_lab, hi_lab = TRANS_LABELS
+            floor = f'{trans:.0%}' if trans is not None else ''
+            names = {lo_lab: f'{floor}-{lo_lab:.0%}' if floor else f'<{lo_lab:.0%}',
+                     hi_lab: f'{lo_lab:.0%}-{hi_lab:.0%}'}
+            def label(t, kept):
+                if not kept:
+                    return f'dropped (<{trans:.0%})'
+                for lev in (lo_lab, hi_lab):
+                    if t < lev:
+                        return names[lev]
+                return ''
+            cloud = pd.Series([label(t, k) for t, k in zip(tr, keep)], index=allf.index)
             pd.DataFrame({'file': allf['file'], 'Julian_Date': allf['Julian_Date'], 'exptime': allf['exptime'],
-                          'transparency': tr.round(4), 'used': keep.astype(int)}).to_csv(
+                          'transparency': tr.round(4), 'cloud': cloud, 'used': keep.astype(int)}).to_csv(
                 os.path.join(outdir, f'{title}_transparency_{b}.csv'), index=False)
-            all_csv = os.path.join(outdir, f'{title}Results_{b}_allframes.csv')
+
+            # Cloud plot (every frame): grey = dropped, orange = up to 80%, yellow = 80-90%
+            bands_ = [(trans, '0.6', 'dropped')] if trans is not None else []
+            bands_ += [(lev, col, names[lev]) for lev, col in ((lo_lab, '#f4b183'), (hi_lab, '#fde3a7'))
+                       if trans is None or lev > trans]
+            # (all frames, written under the Results file's own name in a temporary folder so
+            # the plot is titled properly)
+            import tempfile, shutil
+            tmpd = tempfile.mkdtemp()
+            all_csv = os.path.join(tmpd, os.path.basename(results_csv))
             allf.to_csv(all_csv, index=False)
             try:
-                png = cp.cloud_plot(all_csv, out=outdir, threshold=trans or cp.THRESHOLD, show=False)
+                png = cp.cloud_plot(all_csv, out=outdir, show=False, bands=bands_)
                 os.replace(png, os.path.join(outdir, f'{title}_cloud_{b}.png'))
             except Exception as e:
                 print(f'  (cloud plot not made: {e})')
+            shutil.rmtree(tmpd, ignore_errors=True)
+
+            # Summary
+            n_keep, n_all = int(keep.sum()), len(allf)
             if trans is None:
-                os.remove(all_csv)
+                how = 'kept every frame' + (' (--plainsum)' if combine == 'sum' and trans_default else '')
             else:
-                n_keep = int(keep.sum())
-                print(f'  Transparency >= {trans:.0%}: keeping {n_keep} of {len(allf)} frames '
-                      f'(dropped {len(allf) - n_keep}; lowest was {tr.min():.0%})')
-                if n_keep < 3:
-                    print(f'  Fewer than 3 clear frames in {b}; skipping this filter')
-                    continue
-                if n_keep < len(allf):
+                how = (f'dropped {n_all - n_keep} of {n_all} below {trans:.0%}'
+                       + (' (default)' if trans_default else '') + f', lowest {tr.min():.0%}')
+            counts = [(names[lev], int((cloud == names[lev]).sum())) for lev in (lo_lab, hi_lab)
+                      if trans is None or lev > trans]
+            counts = [(n_, k) for n_, k in counts if k]
+            if counts:
+                print(f'  Transparency: {how}. Kept but labelled: '
+                      + ', '.join(f'{k} at {n_}' for n_, k in counts)
+                      + " (shaded in the cloud plot, 'cloud' column in the Results CSV;"
+                      + f' --trans {int(round(100 * hi_lab))} would drop them)')
+            else:
+                print(f'  Transparency: {how}. All {n_keep} kept frames at {hi_lab:.0%} or better')
+            if n_keep < 3:
+                print(f'  Fewer than 3 clear frames in {b}; skipping this filter')
+                continue
+            if n_keep < n_all or show_plots:
+                if n_keep < n_all:
                     clear = set(allf.loc[keep, 'file'])
                     pipe._images_by_filter[b] = [f for f in images[b] if f in clear]
-                    print(f'  Redoing the photometry on the {n_keep} clear frames')
-                    with plots.capture(None):
-                        pipe.perform_var_fwhm_phot(b, save_ref_star_coords=False, display_apertures=False,
-                                                   save=True, plot=show_plots, errorshow=True, title=title)
+                    print(f'  Redoing the photometry on the {n_keep} frames kept')
+                with plots.capture(None):
+                    pipe.perform_var_fwhm_phot(b, save_ref_star_coords=False, display_apertures=False,
+                                               save=True, plot=show_plots, errorshow=True, title=title)
+            # the transparency and its label, in the Results CSV
+            res = pd.read_csv(results_csv)
+            lab = dict(zip(allf['file'], cloud)); trv = dict(zip(allf['file'], tr.round(4)))
+            res['transparency'] = res['file'].map(trv)
+            res['cloud'] = res['file'].map(lab).fillna('')
+            res.to_csv(results_csv, index=False)
             used_bands.append(b)
             pipe.calc_ap_ratio(b, large_fwhm=LARGE_FWHM, mean=True, median=False, title=title)
             pipe.find_mags(b, save=True, save_ref_star_coords=False, display_apertures=False, title=title)
@@ -508,7 +563,8 @@ def main(argv=None):
     p.add_argument('--exclude', help='comparison stars to drop, e.g. 2,4 (next best fill in)')
     p.add_argument('--ncomp', type=int, default=N_STARS, help=f'number of comparison stars (default {N_STARS})')
     p.add_argument('--trans', type=float, help='keep only frames with at least this transparency, '
-                                               'e.g. 90 (percent); default: keep every frame')
+                                               'e.g. 90 (percent); default: drop below 50%% and label '
+                                               '50-80%% and 80-90%%; 0 = keep every frame')
     p.add_argument('--plainsum', action='store_true',
                    help='combine the comparison stars by a plain sum (the old way) instead of the '
                         'robust version that drops misbehaving stars')

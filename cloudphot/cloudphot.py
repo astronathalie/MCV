@@ -123,8 +123,13 @@ def cloud_numbers(df, clear_fraction=CLEAR_FRACTION, exptime='auto'):
     return transparency, sky, scatter
 
 
-def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CLEAR_FRACTION):
+def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CLEAR_FRACTION,
+               bands=None):
     """Make the four-panel cloud diagnostic for one PhotStars Results CSV.
+    bands (optional): transparency levels to mark instead of the single threshold,
+    as [(level, colour, label), ...] from lowest to highest, e.g.
+    [(0.5, '0.65', 'dropped'), (0.8, '#f7c59f', '50-80%'), (0.9, '#fbe7a1', '80-90%')]:
+    frames below the first level get the first colour, and so on.
     Returns the path of the saved PNG."""
     import matplotlib.pyplot as plt
     from astropy.time import Time
@@ -140,18 +145,34 @@ def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CL
     ut = (jd - t0.jd) * 24
     date = t0.datetime.date().isoformat()
     name, _, filt = _title_from_name(csv)
-    cloudy = (transparency < threshold).to_numpy()
+    tvals = transparency.to_numpy()
+    if bands:
+        levels = [b[0] for b in bands]
+        shade = []
+        for t in tvals:
+            col = None
+            for lev, colour, _ in bands:
+                if t < lev:
+                    col = colour
+                    break
+            shade.append(col)
+        cloudy = np.array([c is not None for c in shade])
+    else:
+        levels = [threshold]
+        cloudy = (transparency < threshold).to_numpy()
+        shade = ['0.85' if c else None for c in cloudy]
     half = 0.5 * np.median(np.diff(ut)) if len(ut) > 1 else 0.01
 
     target = 'norm_target_rel_flux' if 'norm_target_rel_flux' in df else None
     n = 4 if target else 3
     fig, ax = plt.subplots(n, 1, figsize=(8, 2.25 * n), sharex=True)
     for a in ax:
-        for x0, c in zip(ut, cloudy):
-            if c:
-                a.axvspan(x0 - half, x0 + half, color='0.85', lw=0)
+        for x0, c in zip(ut, shade):
+            if c is not None:
+                a.axvspan(x0 - half, x0 + half, color=c, lw=0)
     ax[0].plot(ut, transparency, 'o-', ms=3, color='k')
-    ax[0].axhline(threshold, ls=':', c='r')
+    for lev in levels:
+        ax[0].axhline(lev, ls=':', c='r')
     ax[0].set_ylabel('Comparison-star\nflux (transparency)')
     ax[1].plot(ut, sky, 'o-', ms=3, color='tab:blue')
     ax[1].set_ylabel('Sky background\n(ADU/s)' if sky.attrs.get('per_second') else 'Sky background\n(ADU)')
@@ -163,8 +184,20 @@ def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CL
         ax[3].set_ylabel(f'{name}\nrelative flux')
     ax[-1].set_xlabel(f'UT (hours), {date}')
     label = f'{name}, {date}' + (f', {filt}' if filt else '')
-    ax[0].set_title(f'{label}: grey = transparency below {threshold:.0%} (cloud)  '
-                    f'[{cloudy.sum()} of {len(df)} frames]', fontsize=10)
+    if bands:
+        parts, lo = [], None
+        for lev, colour, name_ in bands:
+            k = int(np.sum((tvals < lev) & (tvals >= lo if lo is not None else True)))
+            parts.append(f'{name_}: {k}')
+            lo = lev
+        from matplotlib.patches import Patch
+        ax[0].legend(handles=[Patch(color=c, label=f'{n_} (< {l:.0%})' if i == 0 else n_)
+                              for i, (l, c, n_) in enumerate(bands)],
+                     fontsize=7, loc='lower left', framealpha=0.9)
+        ax[0].set_title(f'{label}\n' + ', '.join(parts) + f' (of {len(df)} frames)', fontsize=10)
+    else:
+        ax[0].set_title(f'{label}: grey = transparency below {threshold:.0%} (cloud)  '
+                        f'[{cloudy.sum()} of {len(df)} frames]', fontsize=10)
     plt.tight_layout()
 
     stem = os.path.splitext(os.path.basename(csv))[0]
@@ -178,7 +211,7 @@ def cloud_plot(csv, out=None, threshold=THRESHOLD, show=False, clear_fraction=CL
         plt.close(fig)
 
     corr = np.corrcoef(transparency, sky)[0, 1] if sky.notna().all() else np.nan
-    print(f'{os.path.basename(csv)}: {cloudy.sum()} of {len(df)} frames below {threshold:.0%} '
+    print(f'{os.path.basename(csv)}: {cloudy.sum()} of {len(df)} frames below {max(levels):.0%} '
           f'transparency (lowest {transparency.min():.0%}); sky vs transparency r = {corr:+.2f}')
     print(f'  -> {png}')
     return png
