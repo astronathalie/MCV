@@ -51,12 +51,17 @@ warnings.filterwarnings('ignore')
 # ---- Default settings (the same as photstars26.ipynb) ----
 RDNOISE = 1.7
 GAIN = 1.76            # None = 4*EGAIN from each header
-AP_R = 15              # minimum aperture / annulus radii (px)
-AN_I = 25
-AN_O = 30
-LARGER_AP = 18         # calc_ap_ratio larger aperture
+AP_FWHM = 1.25         # aperture radius = AP_FWHM x FWHM of each frame ...
+AP_MIN = 4             # ... but at least AP_MIN px
+AP_R = 8               # fixed aperture (px), used if a frame's FWHM can't be measured
+AN_I = 15              # sky annulus at least AN_I-AN_O px (inner edge also at least 3 x FWHM)
+AN_O = 25
+LARGE_FWHM = 4         # calc_ap_ratio larger aperture = LARGE_FWHM x FWHM (at least 3)
 # comparison-star finding (createconfig.find_comparison_stars)
-N_STARS = 5
+N_STARS = 5            # comparison stars to use (default; n_comp / --ncomp)
+COMBINE = 'robust'     # comparison stars: 'robust' (plain sum that drops/clips misbehaving stars) or 'sum' (--plainsum)
+COMP_RMS_CUT = 3.0     # drop a comparison star that is this many times noisier than the others
+COMP_FRAME_CLIP = 5.0  # leave a star out of a frame where it is this many sigma off
 EDGE_BUFFER = 100
 SAT_LIMIT = 35000
 COMP_AP_R = 8
@@ -234,8 +239,9 @@ def plot_check(ref, star, target_ra, target_dec, candidates, used, vsx_table, ti
     plt.show()
 
 
-def choose_comparison_stars(candidates, use=None, exclude=None):
-    """Indices (into candidates) of the comparison stars to use."""
+def choose_comparison_stars(candidates, use=None, exclude=None, n_comp=N_STARS):
+    """Indices (into candidates) of the comparison stars to use: the best n_comp
+    by S/N, or exactly `use`, or the best n_comp after dropping `exclude`."""
     n = len(candidates)
     if use:
         bad = [j for j in use if not 0 <= j < n]
@@ -243,7 +249,7 @@ def choose_comparison_stars(candidates, use=None, exclude=None):
             raise ValueError(f'use={use}: there are only candidates 0-{n - 1}')
         return list(use)
     excl = set(exclude or [])
-    return [j for j in range(n) if j not in excl][:N_STARS]
+    return [j for j in range(n) if j not in excl][:n_comp]
 
 
 def _cloudphot():
@@ -270,9 +276,10 @@ def _trans_fraction(trans):
 # ------------------------------------------------------------------ main entry
 
 def run_photstars(folder, star, filters=None, date=None, out=None, period=None, phase_zero=None,
-                  use=None, exclude=None, check_only=False, trans=None,
+                  use=None, exclude=None, check_only=False, trans=None, n_comp=N_STARS,
                   show_plots=True, rdnoise=RDNOISE, gain=GAIN, aperture_radius=AP_R,
-                  annulus_inner=AN_I, annulus_outer=AN_O):
+                  annulus_inner=AN_I, annulus_outer=AN_O, aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
+                  combine=COMBINE):
     """
     folder:     folder with the images (subfolders are searched too)
     star:       star name as SIMBAD knows it; its images are found by file name
@@ -286,7 +293,11 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
     check_only: stop after the check plot (to look at the candidates before choosing)
     trans:      keep only frames with at least this transparency, e.g. 90 (percent) or 0.9;
                 None = keep every frame
+    n_comp:     number of comparison stars (default 5; ignored when `use` lists them)
     show_plots: show figures (notebook); False = only save them (terminal)
+    combine:    'robust' (default: the plain sum of the comparison stars, but dropping a star
+                that misbehaves all night and leaving one out of single bad frames) or 'sum'
+                (the old plain sum; --plainsum)
     Returns a list with one dict per night: title, output folder, config, reference image.
     """
     import createconfig as cc
@@ -334,7 +345,10 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         images = {b: [f['path'] for f in fs if f['filter'] == b] for b in bands}
         pipe = _AutoPipeline(images, file_dir=outdir, star_list_pix=[], target_name=star,
                              rdnoise=rdnoise, aperture_radius=aperture_radius,
-                             annulus_inner=annulus_inner, annulus_outer=annulus_outer, gain=gain)
+                             annulus_inner=annulus_inner, annulus_outer=annulus_outer, gain=gain,
+                             aperture_fwhm=aperture_fwhm, aperture_min=aperture_min,
+                             comp_combine=combine, comp_rms_cut=COMP_RMS_CUT,
+                             comp_frame_clip=COMP_FRAME_CLIP)
 
         # Reference image: the sharpest frame
         print('  Choosing the reference image (sharpest frame):')
@@ -349,13 +363,13 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            candidates = cc.find_comparison_stars(target_ra, target_dec, src, ref, N_CANDIDATES,
+            candidates = cc.find_comparison_stars(target_ra, target_dec, src, ref, max(N_CANDIDATES, n_comp + 5),
                                                   EDGE_BUFFER, MIN_SEP_TARGET, COMP_AP_R, SAT_LIMIT)
         print('  ' + buf.getvalue().split('\nTop')[0].strip().replace('\n', '\n  '))
         if len(candidates) == 0:
             print('  No comparison stars found; skipping this night')
             continue
-        used = choose_comparison_stars(candidates, use=use, exclude=exclude)
+        used = choose_comparison_stars(candidates, use=use, exclude=exclude, n_comp=n_comp)
         how = f'use={list(use)}' if use else (f'exclude={list(exclude)}' if exclude else 'best by S/N')
         print(f'  Comparison-star candidates ({how}; * = in use):')
         for k, c in enumerate(candidates):
@@ -433,7 +447,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                         pipe.perform_var_fwhm_phot(b, save_ref_star_coords=False, display_apertures=False,
                                                    save=True, plot=show_plots, errorshow=True, title=title)
             used_bands.append(b)
-            pipe.calc_ap_ratio(b, larger_ap=LARGER_AP, mean=True, median=False, title=title)
+            pipe.calc_ap_ratio(b, large_fwhm=LARGE_FWHM, mean=True, median=False, title=title)
             pipe.find_mags(b, save=True, save_ref_star_coords=False, display_apertures=False, title=title)
 
         # Light curves (plot_relative saves its own PNG)
@@ -492,8 +506,12 @@ def main(argv=None):
     p.add_argument('--check', action='store_true', help='stop after the check plot (look at the comparison stars)')
     p.add_argument('--use', help='comparison stars to use, by number in the check plot, e.g. 0,1,3,5,7')
     p.add_argument('--exclude', help='comparison stars to drop, e.g. 2,4 (next best fill in)')
+    p.add_argument('--ncomp', type=int, default=N_STARS, help=f'number of comparison stars (default {N_STARS})')
     p.add_argument('--trans', type=float, help='keep only frames with at least this transparency, '
                                                'e.g. 90 (percent); default: keep every frame')
+    p.add_argument('--plainsum', action='store_true',
+                   help='combine the comparison stars by a plain sum (the old way) instead of the '
+                        'robust version that drops misbehaving stars')
     a = p.parse_args(argv)
     star = a.star or input('Star (as SIMBAD knows it): ').strip()
     filters = [f.strip() for f in a.filters.split(',')] if a.filters else None
@@ -501,8 +519,8 @@ def main(argv=None):
     try:
         done = run_photstars(a.folder, star, filters=filters, date=a.date, out=a.out,
                              period=a.period, phase_zero=a.phase_zero, use=nums(a.use),
-                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans,
-                             show_plots=False)
+                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans, n_comp=a.ncomp,
+                             show_plots=False, combine='sum' if a.plainsum else COMBINE)
     except (ValueError, FileNotFoundError) as e:
         print(f'photstars: {e}')
         return 1

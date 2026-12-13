@@ -63,8 +63,10 @@ class PhotometryPipeline:
     """
     def __init__(self,
                  aperture_radius: float = 8,
-                 annulus_inner: float = 22,
-                 annulus_outer: float = 30,
+                 annulus_inner: float = 15,
+                 annulus_outer: float = 25,
+                 aperture_fwhm: float = 1.25,
+                 aperture_min: float = 4,
                  gain: float = None,
                  rdnoise: float = 2.8,
                  zmag_key: str = 'ZMAG',
@@ -72,7 +74,9 @@ class PhotometryPipeline:
                  sat_limit: float = 60000,
                  generic_zp: dict = GENERIC_ZP,
                  generic_zp_err: float = GENERIC_ZP_ERR):
-        self.ap_radius = aperture_radius
+        self.ap_radius = aperture_radius     # fixed aperture, used if the FWHM can't be measured
+        self.ap_fwhm = aperture_fwhm         # aperture = aperture_fwhm x FWHM ...
+        self.ap_min = aperture_min           # ... but at least aperture_min px
         self.an_inner = annulus_inner
         self.an_outer = annulus_outer
         self.gain = gain
@@ -83,9 +87,9 @@ class PhotometryPipeline:
         self.generic_zp = generic_zp or {}
         self.generic_zp_err = generic_zp_err
         self._simbad_cache = {}
-        '''The aperture radii are the minimum values; each image uses
-        max(aperture_radius, FWHM), max(annulus_inner, 3*FWHM) and
-        max(annulus_outer, annulus_inner + 5), as in PhotStars.
+        '''Each source uses aperture = max(aperture_min, aperture_fwhm x FWHM),
+        annulus max(annulus_inner, 3*FWHM) to max(annulus_outer, inner + 5), as in
+        PhotStars; aperture_radius is used if the FWHM can't be measured.
         GAIN: if None, each image uses 4*EGAIN from its own header (2x2 binning).
         generic_zp: {filter: zero point} used when a header has no ZMAG
         (None or {} = never use a generic zero point).
@@ -274,17 +278,17 @@ class PhotometryPipeline:
             row.update({'x': x, 'y': y, 'note': 'source is off the image'})
             return row
 
-        # Aperture from the FWHM of this source (minimums from the settings)
+        # Aperture from the FWHM of this source: aperture_fwhm x FWHM, at least aperture_min
         fwhm = self.find_fwhm(im, positions=[(x, y)], size=30)
         if len(fwhm):
             medianfwhm = float(np.median(fwhm))
-            ap_r = int(max(self.ap_radius, medianfwhm))
-            an_i = int(max(self.an_inner, medianfwhm * 3))
-            an_o = int(max(self.an_outer, an_i + 5))
+            ap_r = int(round(max(self.ap_min, self.ap_fwhm * medianfwhm)))
+            an_i = int(round(max(self.an_inner, medianfwhm * 3)))
+            an_o = int(round(max(self.an_outer, an_i + 5)))
         else:
             medianfwhm = np.nan
             ap_r, an_i, an_o = self.ap_radius, self.an_inner, self.an_outer
-            notes.append('FWHM failed, minimum aperture used')
+            notes.append('FWHM failed, fixed aperture used')
         if ap_r > 20:
             print(f"Warning: aperture radius {ap_r} is larger than 20 pixels. Check the image {im}.")
         row.update({'fwhm': medianfwhm, 'ap_r': ap_r, 'an_inner': an_i, 'an_outer': an_o})

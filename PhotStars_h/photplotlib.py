@@ -10,6 +10,7 @@ from astropy import units as u
 from astropy.wcs import WCS
 import pandas as pd
 import os
+import re
 import shutil
 import tempfile
 import weakref
@@ -35,19 +36,9 @@ from astroquery.jplhorizons import Horizons
 from astroquery.simbad import Simbad
 from datetime import datetime
 
-def update_image_header(path, cards):
-    """Set header keywords in place without recompressing the pixels (the same
-    approach as CalcZPMag_Nitro.update_image_header).
-
-    For .fz files this edits the compressed table's header directly, so the
-    image is never decompressed and recompressed. Writes to the header that
-    PhotometryPipeline._read_header reads: extension 1 if the file has one,
-    otherwise the primary header.
-    cards: {keyword: value} or {keyword: (value, comment)}"""
-    with fits.open(path, mode='update', disable_image_compression=True) as hdul:
-        hdr = hdul[1].header if len(hdul) > 1 else hdul[0].header
-        for key, value in cards.items():
-            hdr[key] = value
+# Observatory location for JPL Horizons (moving targets). Horizons wants degrees
+# (east positive) and the elevation in KILOMETRES.
+WINER_LOC = {'lon': -110 - 36/60 - 6.42/3600, 'lat': 31 + 39/60 + 56.08/3600, 'elevation': 1.5157}
 
 
 ###################################
@@ -65,19 +56,29 @@ class PhotometryPipeline:
                  ref_image: str = None,
                  target_name: str = None,
                  aperture_radius: float = 8,
-                 annulus_inner: float = 22,
-                 annulus_outer: float = 30,
+                 annulus_inner: float = 15,
+                 annulus_outer: float = 25,
+                 aperture_fwhm: float = 1.25,
+                 aperture_min: float = 4,
                  afactor: float = 1.0,
                  bfactor: float = 1.0,
                  gap: float = 5.0,
                  theta: float = 0,
                  gain: float = None,
-                 rdnoise: float = 2.8):
+                 rdnoise: float = 2.8,
+                 non_sid_id: str = None,
+                 non_sid_loc=None,
+                 comp_combine: str = 'robust',
+                 comp_rms_cut: float = 3.0,
+                 comp_frame_clip: float = 5.0,
+                 comp_var_limit: float = 0.01):
         self.file_dir = file_dir
         self.star_list_pix = star_list_pix
         self.ref_image = ref_image
         self.target_name = target_name
-        self.ap_radius = aperture_radius
+        self.ap_radius = aperture_radius     # fixed aperture (perform_phot; fallback if the FWHM can't be measured)
+        self.ap_fwhm = aperture_fwhm         # perform_var_fwhm_phot: aperture = aperture_fwhm x FWHM ...
+        self.ap_min = aperture_min           # ... but at least aperture_min px
         self.an_inner = annulus_inner
         self.an_outer = annulus_outer
         self.a = afactor
@@ -86,6 +87,20 @@ class PhotometryPipeline:
         self.theta = theta
         self.gain = gain
         self.rdnoise = rdnoise
+        # Moving (non-sidereal) targets: the object's JPL Horizons name/number, and the
+        # observatory (default Winer). Used when a photometry function gets non_sidereal=True.
+        self.non_sid_id = non_sid_id
+        self.non_sid_loc = non_sid_loc
+        # How the comparison stars are combined (see _ensemble):
+        #   'robust'   = the plain sum, but dropping a star
+        #                that is comp_rms_cut x noisier than the others all night, and leaving a
+        #                star out of single frames where it jumps by more than comp_frame_clip sigma
+        #   'sum'      = the old plain sum of the comparison-star fluxes
+        self.comp_combine = comp_combine
+        self.comp_rms_cut = comp_rms_cut
+        self.comp_frame_clip = comp_frame_clip
+        self.comp_var_limit = comp_var_limit   # slow variation (time-binned rms, fraction) above which a
+                                               # star is dropped (if it's an outlier) or warned about
         '''The above parameters are default values and can be changed if needed
         The value are set when you run it.
         The gain and rdnoise are set to correct values (MAY 2025 RLMT) but can be changed if needed
@@ -171,319 +186,66 @@ class PhotometryPipeline:
         t = Time(t, location=site)
         return (t.tdb + t.light_travel_time(target_coord, 'barycentric')).jd
 
-    def perform_phot(self, filt,
-                     save=True,
-                     plot=True,
-                     save_ref_star_coords=False,
-                     display_apertures=False,
-                     HJD = False,
-                     use_hdr_ap = False,
-                     large_ap = False,
-                     errorshow = True,
-                     title = None,
-                     non_sidereal = False):
-        '''
-        Perform relative photometry on a set of images
-        Variable FWHM photometry is implemented in different definitions.
-        By default the code will save to a csv file and plot results, this can be turned off with flags
-        '''
-        images = self._load_images(filt)
-        if not images:
-            raise FileNotFoundError(f"No images for filter {filt}")
-        ref = self.ref_image or images[0]
-        hdr = self._read_header(ref)
-        wcs = WCS(hdr)
-        # convert pix->world->pix for all
-        coords = [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-        # add the target star to the list
-        if self.target_name is None:
-            try:
-                target_name = hdr['BLKNAME']
-            except KeyError:
-                target_name = hdr['OBJECT']
-            print('Target Name:', target_name)
-        else:
-            target_name = self.target_name
-            print('Target Name:', target_name)
-        # Convert the target coordinates to degrees
-        if not non_sidereal:
-            Simbad.add_votable_fields('pmra', 'pmdec')
-            result = Simbad.query_object(target_name)
-            target = SkyCoord(
-                ra=result['ra'][0],
-                dec=result['dec'][0],
-                unit=(u.deg, u.deg),
-                pm_ra_cosdec=result['pmra'][0]*u.mas/u.yr,
-                pm_dec=result['pmdec'][0]*u.mas/u.yr,
-                obstime=Time('J2000.0'),
-                frame='icrs'
-            )
-            target = target.apply_space_motion(new_obstime=Time(datetime.now().isoformat()))
-            ra = target.ra.deg
-            dec = target.dec.deg
-            print('Target RA:', ra)
-            print('Target Dec:', dec)
-            coords = [(ra, dec)] + coords
-        all_results = []
+    ###                                   ###
+    ### Photometry: one core for all modes ###
+    ###                                   ###
+    # perform_phot, perform_var_fwhm_phot and find_mags all run _photometry;
+    # they differ only in where the apertures come from and in these settings.
+    _MODES = {
+        # relative photometry with fixed apertures (or the frame table's, use_hdr_ap)
+        'phot': dict(results='_Results_', recenter_msg='Background is too high, recentering',
+                     drop_bad_frames=True, magnitudes=False, can_plot=True, returns_table=True,
+                     big_display=False),
+        # relative photometry with apertures from each frame's FWHM (recorded in the frame table)
+        'var_fwhm': dict(results='Results_', recenter_msg='Backround is higher than the star, recentering',
+                         drop_bad_frames=True, magnitudes=False, can_plot=True, returns_table=True,
+                         big_display=True),
+        # calibrated magnitudes (SCALE from the frame table, ZMAG from the header)
+        'mags': dict(results='Results_Cal_', recenter_msg='Backround too high, recentroiding',
+                     drop_bad_frames=True, magnitudes=True, can_plot=False, returns_table=False,
+                     big_display=False),
+    }
 
-        # Loop over each image file
-        for im in images:
-            hdr = self._read_header(im)
-            exptime = hdr['EXPTIME']
-            jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
-            if non_sidereal:
-                non_sid_obj=Horizons(id=non_sid_id, location=non_sid_loc, epochs=jd)
-                eph=non_sid_obj.ephemerides()
-                ra=eph['RA'][0]
-                dec=eph['DEC'][0]
-                print('Target RA:', ra)
-                print('Target Dec:', dec)
-                coords = [(ra, dec)] + [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-            data = self._get_data(im)
-            wcs = WCS(hdr)
-            xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
-            if save_ref_star_coords:
-                star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
-                target_name = target_name.replace(' ', '_')
-                star_list_saving.to_csv(self.file_dir + '/' + title + '_ref_star_coords.csv', index=False)
-                print('Saving reference star coordinates to', title + '_ref_star_coords.csv')
-            exptime = hdr['EXPTIME']
-            if HJD:
-                # Get the Julian Date from the header and add the half exposure time to get the mid-exposure time
-                exptime = hdr['EXPTIME']
-                exptimedays = exptime/(24*3600)
-                addjd = exptimedays/2
-                jd = self._bjd_tdb(hdr, SkyCoord(*coords[0], unit='deg'))  # HJD flag now returns BJD_TDB
-            else:
-                jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
-            file_results = {'file': im, 'Julian_Date': jd}
-            sigclip = SigmaClip(sigma=3., maxiters=10)
-            skip_file = False
-            # Begin WCS Check:
-            try:
-                header=self._read_header(im)
-                wcs = WCS(header)
-                # If WCS has no celestial axes, this will fail
-                if not wcs.has_celestial:
-                    raise ValueError("No celestial WCS")
-                # Try a world → pixel transform as a functional test
-                x1, y1 = wcs.all_world2pix(ra,dec,0)
-                # Catch NaNs
-                if not (x1 == x1 and y1 == y1):
-                    raise ValueError("NaN pixel coordinates")
-            except Exception:
-                print("WCS Failure; skipping file: ", im)
-                skip_file=True
-                continue
-            for i, (x, y) in enumerate(xy):
-                if use_hdr_ap:
-                    ap_r = hdr['AP_R']
-                    an_i = hdr['AN_R1']
-                    an_o = hdr['AN_R2']
-                else:
-                    ap_r = self.ap_radius
-                    an_i = self.an_inner
-                    an_o = self.an_outer
-                if large_ap:
-                    ap_r = ap_r * 2.5
-                ap = CircularAperture((x, y), r=ap_r)
-                an = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
-                # Begin Saturation Check
-                mask = ap.to_mask(method='center')
-                cutout = mask.cutout(data)
-                ap_pixels = cutout[mask.data.astype(bool)]
-                # Check for saturation
-                if np.any(ap_pixels > 60000):
-                    print(f"Saturated pixel found in {im}!")
-                    skip_file = True
-                bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                #ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                ap_stats = ApertureStats(data, ap)
-                #print(x,y)
-                # Recentroid the aperture
-                if bkg_stats.median > ap_stats.mean:
-                    print('Background is too high, recentering')
-                    an = CircularAnnulus((x, y), r_in= an_i + 10, r_out=an_o + 10)
-                    bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                x0, y0 = x, y
-                try:
-                    # Background-subtract only a cutout around the star (it just has to hold the
-                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
-                    cx0 = max(int(round(float(x))) - 30, 0)
-                    cy0 = max(int(round(float(y))) - 30, 0)
-                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
-                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
-                    if np.isnan(x) or np.isnan(y):
-                        raise ValueError
-                except Exception:
-                    print(f"  → centroid failed for star {i} on image {im}, trying again")
-                    x, y = x0, y0
-                    ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                    x, y = ap_stats.centroid
-                # try:
-                #     x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                #     if np.isnan(x) or np.isnan(y):
-                #         raise ValueError
-                #     x, y = float(x), float(y)
-                # except Exception:
-                #     x, y = x0, y0
+    @staticmethod
+    def _skip_reason(saturated_stars, negative_star):
+        """'a saturated pixel on star 3 and a negative source sum on star 0 (the target)'"""
+        name = lambda k: f'star {k} (the target)' if k == 0 else f'star {k}'
+        reasons = []
+        if saturated_stars:
+            reasons.append('a saturated pixel on ' + ', '.join(name(k) for k in saturated_stars))
+        if negative_star is not None:
+            reasons.append('a negative source sum on ' + name(negative_star))
+        return ' and '.join(reasons)
 
+    def _horizons_location(self):
+        """Observer location for Horizons: non_sid_loc (an MPC code like '648', or a
+        dict of lon/lat in degrees and elevation in km), default Winer."""
+        loc = self.non_sid_loc if self.non_sid_loc is not None else WINER_LOC
+        if isinstance(loc, dict) and float(loc.get('elevation', 0)) > 10:
+            loc = dict(loc, elevation=float(loc['elevation']) / 1000)
+            print(f"non_sid_loc elevation looks like metres; using {loc['elevation']:.4f} km for Horizons")
+        return loc
 
-                aperture = CircularAperture((x, y), r=ap_r)
-                annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
+    def _horizons_radec(self, jds):
+        """{jd: (ra, dec)} of the moving target at each UTC JD, from JPL Horizons
+        (one query per 50 epochs instead of one per frame)."""
+        if not self.non_sid_id:
+            raise ValueError("non_sidereal=True needs the object's JPL Horizons name or number: "
+                             "PhotometryPipeline(..., non_sid_id='433')")
+        loc = self._horizons_location()
+        jds = sorted(set(jds))
+        out = {}
+        for k in range(0, len(jds), 50):
+            chunk = jds[k:k + 50]
+            eph = Horizons(id=self.non_sid_id, location=loc, epochs=chunk).ephemerides()
+            for jd, ra, dec in zip(eph['datetime_jd'], eph['RA'], eph['DEC']):
+                out[float(jd)] = (float(ra), float(dec))
+        # Horizons may round the epochs: match each requested JD to the nearest one returned
+        got = np.array(sorted(out))
+        return {jd: out[float(got[np.argmin(np.abs(got - jd))])] for jd in jds}
 
-                # Perform aperture photometry
-                phot_table = aperture_photometry(data, aperture)
-                bkgstats = ApertureStats(data, annulus_aperture, sigma_clip=sigclip)
-
-                # Calculate the background in the annulus
-                bkg_mean = bkgstats.mean
-                bkg_sum = bkg_mean * aperture.area
-
-                # Subtract the pedestal from the background for the error calculation
-                pedestal = hdr.get('PEDESTAL', 0)  # Default pedestal value if not found
-                bkg_mean_nopedestal = bkg_mean-pedestal
-                bkg_sum_nopedestal = bkg_mean_nopedestal * aperture.area
-
-                # Subtract the background from the aperture photometry
-                source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
-
-                # Check if the  is negative and skip if it is
-                if source_sum < 0:
-                    print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
-                          f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                          f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
-                          f"gain={self.gain}")
-                    skip_file = True
-                    break
-                # if source_sum < 0:
-                #     print(f"Skipping {im} due to negative , image should be inspected.")
-                #     skip_file = True
-                #     break
-
-                # if source_sum < 0:
-                #     source_sum = 0.000001
-                #     print(f" {im} for is negative, setting to 0.000001")
-
-                # Error calculation (Poisson noise + background noise + read noise)
-
-                error = np.sqrt((phot_table['aperture_sum'][0]-pedestal*aperture.area)*self.gain + ((aperture.area)/annulus_aperture.area)*bkg_sum_nopedestal*self.gain + aperture.area*self.rdnoise**2 + aperture.area**2/annulus_aperture.area*self.rdnoise**2)
-
-                # Optionally turn into a magnitude (not used here but useful for reference)
-                source_mag = -2.5 * np.log10(source_sum / exptime)
-                source_mag_err = 1.0857 * error / source_sum
-
-                # Store the results with dynamic column names
-                file_results[f'star_{i}_x'] = x
-                file_results[f'star_{i}_y'] = y
-                file_results[f'star_{i}_flux'] = source_sum
-                file_results[f'star_{i}_error'] = error
-                file_results[f'star_{i}_background'] = bkg_sum
-
-            # Optionally, display the image with the apertures and annuli (set flag to True)
-            # This is useful for checking the positions of the stars are correct
-            if display_apertures:
-                plt.imshow(data, vmin=np.percentile(data, 5), vmax=np.percentile(data, 99), cmap='viridis')
-                for (x, y) in self.star_list_pix:
-                    aperture = CircularAperture((x, y), r=ap_r)
-                    annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
-                    aperture.plot(color='blue', lw=1.5)
-                    annulus_aperture.plot(color='red', lw=1.5)
-                plt.show()
-
-            # Append the results for this file to the list of all results
-            if not skip_file:
-                all_results.append(file_results)
-            if skip_file:
-                print(f"Skipping {im} due to negative source sum on star {i}!, image should be inspected.")
-                continue
-
-        # Convert the results to a DataFrame for easy analysis
-        results_df = pd.DataFrame(all_results)
-
-        # Rename the columns to remove the 'star_0_' prefix for the first star
-        # and replace it with 'target_' for clarity
-        results_df.rename(
-        columns=lambda c: c.replace("star_0_", "target_")
-        if c.startswith("star_0_") else c,
-        inplace=True
-        )
-
-        # add all the comparison stars together
-        results_df['total_flux'] = results_df['star_1_flux'] + results_df['star_2_flux'] + results_df['star_3_flux'] + results_df['star_4_flux'] + results_df['star_5_flux']
-
-        # calculate the relative flux of the target star
-        results_df['target_rel_flux']=results_df['target_flux']/results_df['total_flux']
-
-        # calculate the relative flux of the comparison stars
-        for i in range(1,6):
-            results_df[f'star_{i}_relflux'] = results_df[f'star_{i}_flux']/results_df['total_flux']
-
-        # calculate the error on the total flux
-        total_flux_err = np.sqrt(results_df['star_1_error']**2 + results_df['star_2_error']**2 + results_df['star_3_error']**2 + results_df['star_4_error']**2 + results_df['star_5_error']**2)
-
-        #calculate the error on the relative flux
-        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2))
-
-        # Normalize the relative flux
-        mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
-        results_df['norm_target_rel_flux'] = results_df['target_rel_flux']/mean_rel_flux
-        results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/mean_rel_flux
-
-        # Save the results to a CSV file
-        if save:
-            results_df.to_csv(self.file_dir + '/' + title + '_Results_' + filt + '.csv', index=False)
-
-        if plot:
-            #Plot the relative flux
-            #plt.plot(results_df['Julian_Date'], results_df['target_rel_flux'], 'o')
-            if errorshow:
-                plt.errorbar(results_df['Julian_Date'], results_df['target_rel_flux'], yerr=results_df['target_relerror'], fmt='o')
-            else:
-                plt.scatter(results_df['Julian_Date'], results_df['target_rel_flux'])
-            plt.xlabel('Julian Date')
-            plt.ylabel('Relative Flux')
-            plt.show()
-        # Return the results DataFrame
-        return results_df
-
-    def perform_e_ap_phot(self, filt,
-        save = True,
-        plot = True,
-        display_apertures = False, # display the apertures and annuli on the reference image
-        save_ref_star_coords = False, # save the star list in ra/dec coords for reference image
-        title = None):
-        '''
-        Function to perform elliptical aperture photometry on the images (for windy or bouncy images)
-        Not sure this will totally function right now, might need to be adjusted, should be close.
-        '''
-        # load images
-        images = self._load_images(filt)
-        if not images:
-            raise FileNotFoundError(f"No images for filter {filt}")
-        # read header and world coords of reference
-        ref = self.ref_image or images[0]
-        hdr = self._read_header(ref)
-        wcs = WCS(hdr)
-        coords = [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-        # set default apertures from instance values
-        a = self.a * self.ap_radius
-        b = self.b * self.ap_radius
-        a_in = a + self.gap
-        a_out = a_in + 5
-        b_in = b + self.gap
-        b_out = b_in + 5
-        if self.target_name is None:
-            try:
-                target_name = hdr['BLKNAME']
-            except KeyError:
-                target_name = hdr['OBJECT']
-            print('Target Name:', target_name)
-        else:
-            target_name = self.target_name
-            print('Target Name:', target_name)
-        # Convert the target coordinates to degrees
+    def _target_radec(self, target_name):
+        """Target RA, Dec (deg) from SIMBAD, moved to today with its proper motion."""
         Simbad.add_votable_fields('pmra', 'pmdec')
         result = Simbad.query_object(target_name)
         target = SkyCoord(
@@ -500,168 +262,207 @@ class PhotometryPipeline:
         dec = target.dec.deg
         print('Target RA:', ra)
         print('Target Dec:', dec)
-        coords = [(ra, dec)] + coords
-        all_results = []
-        # Check if the reference star coordinates are provided
-        # if ref_star_coords:
-        #     print('Using reference star coordinates')
-        #     star_list_ra_dec = pd.read_csv(ref_star_coords).values.tolist()
-        # Convert the star list from pixel coordinates to RA/Dec coordinates
-        # Initialize a list to store results for all files
-        for im in images:
-            data = self._get_data(im)
-            hdr = self._read_header(im)
-            wcs = WCS(hdr)
-            xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
-            if save_ref_star_coords:
-                star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
-                target_name = target_name.replace(' ', '_')
-                star_list_saving.to_csv(self.file_dir + '/' + title + '_ref_star_coords.csv', index=False)
-                print('Saving reference star coordinates to', title + '_ref_star_coords.csv')
+        return ra, dec
 
-            # Pull the exposure time from the header, convert to days
-            # Get the Julian Date from the header and add the half exposure time to get the mid-exposure time
-            exptime = hdr['EXPTIME']
-            exptimedays = exptime/(24*3600)
-            addjd = exptimedays/2
-            jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
-            file_results = {'file': im, 'Julian_Date': (jd)}
+    def _var_fwhm_apertures(self, im, xy, data, title):
+        """Aperture and annulus radii from the frame's median FWHM:
+          aperture = aperture_fwhm x FWHM, but at least aperture_min px
+          annulus  = at least annulus_inner-annulus_outer px, inner edge at least 3 x FWHM
+        If the FWHM can't be measured, the fixed aperture_radius is used.
+        Rounded to whole pixels and recorded (with the FWHM) in the frame table
+        (<title>FrameInfo.csv); the image itself is not touched."""
+        fwhm = self.find_fwhm(im, positions = xy, size = 30, data = data)
+        medianfwhm = np.median(fwhm) if len(fwhm) else np.nan
 
-            #Make a 2D background model of the image
-            # bkg_estimator = MedianBackground()
-            # bkg = Background2D(data, (30, 30), filter_size=(3, 3), sigma_clip=SigmaClip(sigma=3), bkg_estimator=bkg_estimator)
-            # new_data = data - bkg.background
+        if np.isfinite(medianfwhm):
+            aperture_radius = max(self.ap_min, self.ap_fwhm * medianfwhm)  # Radius of the aperture
+            annulus_inner_radius = max(self.an_inner, (medianfwhm*3))      # Inner radius of the annulus
+        else:
+            print(f"FWHM could not be measured on {im}; using the fixed aperture of {self.ap_radius} px")
+            aperture_radius = self.ap_radius
+            annulus_inner_radius = self.an_inner
+        annulus_outer_radius = max(self.an_outer, annulus_inner_radius+5)  # Outer radius of the annulus
+        aperture_radius = int(round(aperture_radius))
+        annulus_inner_radius = int(round(annulus_inner_radius))
+        annulus_outer_radius = int(round(annulus_outer_radius))
 
-            # Stats for sigma clipping
-            sigclip = SigmaClip(sigma=3., maxiters=10)
+        if aperture_radius > 20:
+            print(f"Warning: Aperture radius {aperture_radius} is larger than 20 pixels. Check the image {im}.")
 
-            # Perform aperture photometry for each star
-            for i, (x, y) in enumerate(xy):
-                ap = EllipticalAperture((x, y), a=a, b=b, theta = self.theta)
-                an = EllipticalAnnulus((x, y), a_in=a_in, a_out=a_out, b_in=b_in, b_out=b_out, theta = self.theta)
-                # Begin Saturation Check
-                mask = ap.to_mask(method='center')
-                cutout = mask.cutout(data)
-                ap_pixels = cutout[mask.data.astype(bool)]
-                # Check for saturation
-                if np.any(ap_pixels > 60000):
-                    print(f"Saturated pixel found in {im}!")
-                    skip_file = True
-                bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                ap_stats = ApertureStats(data, ap)
+        # Record the aperture and annulus (and the FWHM they came from) in the frame table
+        self._set_frame_info(title, im, AP_R=aperture_radius, AN_R1=annulus_inner_radius,
+                             AN_R2=annulus_outer_radius,
+                             AP_FWHM=round(float(medianfwhm), 2) if np.isfinite(medianfwhm) else np.nan)
+        return aperture_radius, annulus_inner_radius, annulus_outer_radius
 
-                # Recentroid the aperture
-                if bkg_stats.median > ap_stats.mean:
-                    print("Backround is higher than the star, recentering")
-                    an = CircularAnnulus((x, y), r_in=annulus_inner_radius+10, r_out=annulus_outer_radius+10)
-                    bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                x0, y0 = x, y
-                try:
-                    # Background-subtract only a cutout around the star (it just has to hold the
-                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
-                    cx0 = max(int(round(float(x))) - 30, 0)
-                    cy0 = max(int(round(float(y))) - 30, 0)
-                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
-                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
-                    if np.isnan(x) or np.isnan(y):
-                        raise ValueError
-                except Exception:
-                    print(f"  → centroid failed for star {i} on image {im}, trying again")
-                    x, y = x0, y0
-                    ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                    x, y = ap_stats.centroid
-                # try:
-                #     x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                #     if np.isnan(x) or np.isnan(y):
-                #         raise ValueError
-                #     x, y = float(x), float(y)
-                # except Exception:
-                #     x, y = x0, y0
+    # ---------------------------------------------------------------------------
+    # Frame table: per-frame values the pipeline works out (apertures, FWHM, the
+    # aperture-correction SCALE) are kept in <file_dir>/<title>FrameInfo.csv, one
+    # row per image, instead of being written into the science images' headers.
+    # Frames processed by older versions (values in the header only) still work:
+    # if a frame isn't in the table, the header is used.
+    # ---------------------------------------------------------------------------
+    _FRAME_COLS = ['file', 'AP_R', 'AN_R1', 'AN_R2', 'AP_FWHM', 'SCALE', 'SC_ERR']
 
-                aperture = EllipticalAperture((x, y), a= a, b=b, theta=self.theta)
-                annulus_aperture = EllipticalAnnulus((x, y), a_in=a_in, a_out=a_out, b_in=b_in, b_out=b_out, theta = self.theta)
+    def _frame_table_path(self, title):
+        return os.path.join(self.file_dir, f"{title or ''}FrameInfo.csv")
 
-                # Perform aperture photometry
-                phot_table = aperture_photometry(data, aperture)
-                bkgstats = ApertureStats(data, annulus_aperture, sigma_clip=sigclip)
+    def _frame_table(self, title):
+        """{image file name: {column: value}} for this title, loaded from disk once."""
+        tables = self.__dict__.setdefault('_frame_tables', {})
+        if title not in tables:
+            rows = {}
+            path = self._frame_table_path(title)
+            if os.path.exists(path):
+                for r in pd.read_csv(path).to_dict('records'):
+                    rows[r['file']] = {k: v for k, v in r.items() if k != 'file'}
+            tables[title] = rows
+        return tables[title]
 
-                # Calculate the background in the annulus
-                bkg_mean = bkgstats.mean
-                bkg_sum = bkg_mean * aperture.area
+    def _set_frame_info(self, title, im, **values):
+        self._frame_table(title).setdefault(os.path.basename(im), {}).update(values)
 
-                # Subtract the pedestal from the background for the error calculation
-                pedestal = hdr.get('PEDESTAL',0)
-                bkg_mean_nopedestal = bkg_mean-pedestal
-                bkg_sum_nopedestal = bkg_mean_nopedestal * aperture.area
+    def _save_frame_table(self, title):
+        rows = [{'file': f, **v} for f, v in sorted(self._frame_table(title).items())]
+        df = pd.DataFrame(rows)
+        df = df.reindex(columns=self._FRAME_COLS + [c for c in df.columns if c not in self._FRAME_COLS])
+        df.to_csv(self._frame_table_path(title), index=False)
 
+    def _frame_value(self, title, im, hdr, key, default=None):
+        """A per-frame value: the frame table first, then (older runs) the header."""
+        v = self._frame_table(title).get(os.path.basename(im), {}).get(key)
+        if v is not None and not (isinstance(v, float) and np.isnan(v)):
+            return v
+        if hdr is not None and key in hdr:
+            return hdr[key]
+        if default is not None:
+            return default
+        raise KeyError(f"{key} not found for {os.path.basename(im)} (frame table or header)")
 
-                # Subtract the background from the aperture photometry
-                source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
+    def _large_apertures(self, fwhm, ap_r, an_i, an_o, large_fwhm):
+        """The big aperture for calc_ap_ratio: large_fwhm x FWHM (default 4, never less than 3),
+        with its own sky ring starting 3 px outside it so star light and sky don't overlap.
+        The FWHM comes from the frame table (AP_FWHM, from perform_var_fwhm_phot); for frames
+        without it, it's estimated from the aperture (AP_R / aperture_fwhm)."""
+        k = 4.0 if large_fwhm is True else max(3.0, float(large_fwhm))
+        if fwhm is None or not np.isfinite(fwhm):
+            fwhm = ap_r / self.ap_fwhm
+        big_r = int(round(max(k * fwhm, ap_r)))
+        big_an_i = big_r + 3
+        big_an_o = big_an_i + max(10, int(an_o - an_i))
+        return big_r, big_an_i, big_an_o
 
-                # Check if the  is negative and skip if it is
-                if source_sum < 0:
-                    print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
-                          f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                          f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
-                          f"gain={self.gain}")
-                    skip_file = True
-                    break
-                # if source_sum < 0:
-                #     print(f"Skipping {im} due to negative , image should be inspected.")
-                #     continue
+    def _measure_star(self, data, hdr, im, i, x, y, ap_r, an_i, an_o, sigclip, recenter_msg):
+        """Re-centroid one star and measure it. Returns (x, y, source_sum, error,
+        bkg_sum, saturated, negative); on a negative flux the measurements are None."""
+        ap = CircularAperture((x, y), r=ap_r)
+        an = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
+        # Begin Saturation Check
+        mask = ap.to_mask(method='center')
+        cutout = mask.cutout(data)
+        ap_pixels = cutout[mask.data.astype(bool)]
+        # Check for saturation
+        saturated = False
+        if np.any(ap_pixels > 60000):
+            print(f"Saturated pixel found in {im}!")
+            saturated = True
+        bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
+        ap_stats = ApertureStats(data, ap)
 
-                # if source_sum < 0:
-                #     source_sum = 0.000001
-                #     print(f" for {im} is negative, setting to 0.000001")
+        # Recentroid the aperture
+        if bkg_stats.median > ap_stats.mean:
+            print(recenter_msg)
+            an = CircularAnnulus((x, y), r_in=an_i + 10, r_out=an_o + 10)
+            bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
+        x0, y0 = x, y
+        try:
+            # Background-subtract only a cutout around the star (it just has to hold the
+            # 25x25 centroid box) instead of the whole frame; same centroid, much faster
+            cx0 = max(int(round(float(x))) - 30, 0)
+            cy0 = max(int(round(float(y))) - 30, 0)
+            sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
+            xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
+            x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
+            if np.isnan(x) or np.isnan(y):
+                raise ValueError
+        except Exception:
+            print(f"  → centroid failed for star {i} on image {im}, trying again")
+            x, y = x0, y0
+            ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
+            x, y = ap_stats.centroid
 
-                # Error calculation (Poisson noise + background noise (not currently included) + read noise)
-                error = np.sqrt((phot_table['aperture_sum'][0]-pedestal*aperture.area)*self.gain + (aperture.area/annulus_aperture.area)*bkg_sum_nopedestal*self.gain+aperture.area*self.rdnoise**2+ aperture.area**2/annulus_aperture.area*self.rdnoise**2)
+        aperture = CircularAperture((x, y), r=ap_r)
+        annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
 
-                # Optionally turn into a magnitude (not used here but useful for reference)
-                source_mag = -2.5 * np.log10(source_sum / exptime)
-                source_mag_err = 1.0857 * error / source_sum
+        # Perform aperture photometry
+        phot_table = aperture_photometry(data, aperture)
+        bkgstats = ApertureStats(data, annulus_aperture, sigma_clip=sigclip)
 
-                # Store the results with dynamic column names
-                file_results[f'star_{i}_x'] = x
-                file_results[f'star_{i}_y'] = y
-                file_results[f'star_{i}_flux'] = source_sum
-                file_results[f'star_{i}_error'] = error
-                #file_results[f'star_{i}_background'] = bkg_sum
+        # Calculate the background in the annulus
+        bkg_mean = bkgstats.mean
+        bkg_sum = bkg_mean * aperture.area
 
-            if display_apertures:
-                plt.imshow(data, vmin=np.percentile(data, 5), vmax=np.percentile(data, 99), cmap='viridis')
-                for (x, y) in self.star_list_pix:
-                    aperture = EllipticalAperture((x, y), a=a, b=b, theta=self.theta)
-                    annulus_aperture = EllipticalAnnulus((x, y), a_in=a_in, a_out=a_out, b_in=b_in, b_out=b_out, theta = self.theta)
-                    aperture.plot(color='blue', lw=1.5)
-                    annulus_aperture.plot(color='red', lw=1.5)
-                plt.show()
-            # Append the results for this file to the list of all results
-            all_results.append(file_results)
+        # Subtract the pedestal from the background for the error calculation
+        pedestal = hdr.get('PEDESTAL', 0)  # Default pedestal value if not found
+        bkg_mean_nopedestal = bkg_mean-pedestal
+        bkg_sum_nopedestal = bkg_mean_nopedestal * aperture.area
 
-        # Convert the results to a DataFrame for easy analysis
-        results_df = pd.DataFrame(all_results)
+        # Subtract the background from the aperture photometry
+        source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
 
+        # A negative flux means the frame can't be used
+        if source_sum < 0:
+            print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
+                  f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
+                  f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
+                  f"gain={self.gain}")
+            return x, y, None, None, None, saturated, True
+
+        # Error calculation (Poisson noise + background noise + read noise)
+        error = np.sqrt((phot_table['aperture_sum'][0]-pedestal*aperture.area)*self.gain + ((aperture.area)/annulus_aperture.area)*bkg_sum_nopedestal*self.gain + aperture.area*self.rdnoise**2 + aperture.area**2/annulus_aperture.area*self.rdnoise**2)
+        return x, y, source_sum, error, bkg_sum, saturated, False
+
+    @staticmethod
+    def _comp_numbers(df):
+        """The comparison stars in a results table: [1, 2, ..., N] from its star_N_flux columns."""
+        return sorted({int(m.group(1)) for c in df.columns
+                       for m in [re.match(r'star_(\d+)_flux$', c)] if m and int(m.group(1)) > 0})
+
+    def _relative_fluxes(self, results_df, verbose=True):
+        """Target and comparison-star relative fluxes, their errors, and the
+        normalised light curve (added as columns)."""
         # Rename the columns to remove the 'star_0_' prefix for the first star
         # and replace it with 'target_' for clarity
         results_df.rename(
         columns=lambda c: c.replace("star_0_", "target_")
         if c.startswith("star_0_") else c,
-        inplace=True)
+        inplace=True
+        )
 
-        # add all the comparison stars together
-        results_df['total_flux'] = results_df['star_1_flux'] + results_df['star_2_flux'] + results_df['star_3_flux'] + results_df['star_4_flux'] + results_df['star_5_flux']
+        # combine the comparison stars (however many there are; 5 by default)
+        comps = PhotometryPipeline._comp_numbers(results_df)
+        if not comps:
+            raise ValueError('No comparison stars were measured (star_list_pix is empty?)')
+        if getattr(self, 'comp_combine', 'robust') == 'sum' or len(results_df) == 0:
+            total_flux = results_df[f'star_{comps[0]}_flux']
+            for i in comps[1:]:
+                total_flux = total_flux + results_df[f'star_{i}_flux']
+            total_var = results_df[f'star_{comps[0]}_error']**2
+            for i in comps[1:]:
+                total_var = total_var + results_df[f'star_{i}_error']**2
+            total_flux_err = np.sqrt(total_var)
+            results_df['comps_used'] = ','.join(str(i) for i in comps)
+        else:
+            total_flux, total_flux_err, used = self._ensemble(results_df, comps, verbose)
+            results_df['comps_used'] = used
+        results_df['total_flux'] = total_flux
 
         # calculate the relative flux of the target star
         results_df['target_rel_flux']=results_df['target_flux']/results_df['total_flux']
 
         # calculate the relative flux of the comparison stars
-        for i in range(1,6):
+        for i in comps:
             results_df[f'star_{i}_relflux'] = results_df[f'star_{i}_flux']/results_df['total_flux']
-
-        # calculate the error on the total flux
-        total_flux_err = np.sqrt(results_df['star_1_error']**2 + results_df['star_2_error']**2 + results_df['star_3_error']**2 + results_df['star_4_error']**2 + results_df['star_5_error']**2)
 
         #calculate the error on the relative flux
         results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2))
@@ -670,23 +471,426 @@ class PhotometryPipeline:
         mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
         results_df['norm_target_rel_flux'] = results_df['target_rel_flux']/mean_rel_flux
         results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/mean_rel_flux
+        return results_df
+
+    MIN_FRAMES_FOR_CHECKS = 10   # fewer frames than this: no scatter checks, photon-noise weights
+
+    def _ensemble(self, df, comps, verbose=True):
+        """The comparison-star ensemble ("total_flux") for each frame.
+
+        1. Each comparison star is divided by its median flux for the night, so all of
+           them sit near 1 and any of them can be left out of a frame without making
+           the ensemble jump.
+        2. Each star's frame-to-frame scatter relative to the others (point-to-point, from
+           the ratios between pairs of stars, on the clearer half of the night only, so
+           slow drifts and patchy cloud don't count)
+           is compared with what its error bars predict plus the extra scatter all the
+           stars share (scintillation, flat-field errors).
+           A star more than comp_rms_cut x that is dropped for the whole night
+           (worst first, re-checking after each; at least 2 stars are kept).
+           Slow variation (light curve averaged in ~20 time bins, which keeps eclipses and
+           trends but averages away frame-to-frame noise): a star is dropped if it varies by
+           more than comp_var_limit (1% rms) against every other star AND 3x more than the
+           other stars vary among themselves (patchy cloud and colour-dependent extinction
+           make ALL stars wander); a star over 1% that isn't an outlier is only warned about.
+        3. The stars are weighted by brightness, exactly as the plain sum does, so on a
+           night where nothing is dropped or clipped the result IS the plain sum.
+           (Weighting by measured scatter was tried and dropped: under patchy cloud it
+           favours whichever stars agree with the majority, which can be a different
+           part of the sky from the target, and doubled the scatter in tests.)
+        4. On each frame, a star that is more than comp_frame_clip sigma off from the
+           others (cosmic ray, satellite, bad pixel) is left out of that frame.
+        The ensemble is scaled by the summed median fluxes of the stars used, so
+        total_flux has the same size as the old plain sum.
+        Returns total_flux, total_flux_err, and a 'comps_used' string per frame."""
+        F = np.array([df[f'star_{i}_flux'].to_numpy(float) for i in comps])     # (stars, frames)
+        jd = df['Julian_Date'].to_numpy(float) if 'Julian_Date' in df else np.arange(len(df), dtype=float)
+        tord = np.argsort(jd, kind='stable')     # frames in time order
+        E = np.array([df[f'star_{i}_error'].to_numpy(float) for i in comps])
+        nst, nfr = F.shape
+        med = np.nanmedian(F, axis=1)
+        n = F / med[:, None]                    # normalised fluxes
+        s = E / med[:, None]                    # their errors
+        keep = np.ones(nst, bool)
+        use = np.isfinite(n) & np.isfinite(s) & (s > 0)
+        w = med.copy()                          # weights = brightness, the same as the plain sum
+        notes = []
+
+        def robust_rms(x):
+            x = x[np.isfinite(x)]
+            return 1.4826 * np.median(np.abs(x - np.median(x))) if len(x) else np.nan
+
+        def own_variance(mask):
+            """Each kept star's own frame-to-frame variance (normalised flux), from the
+            point-to-point scatter of the ratios between PAIRS of stars: var(i/k) = var_i + var_k, so
+            var_i = (var(i/k) + var(i/l) - var(k/l)) / 2 for any two other stars k, l.
+            The median over all (k, l) pairs means one bad star can't distort the others."""
+            idx = np.flatnonzero(mask)
+            pv = {}
+            for x in idx:
+                for y in idx:
+                    if x < y:
+                        with np.errstate(invalid='ignore', divide='ignore'):
+                            r = (n[x] / n[y])[tord][clear[tord]]
+                        r = r / np.nanmedian(r)
+                        # frame-to-frame changes only: slow drifts (colour/airmass, cloud,
+                        # eclipses, trends) cancel between neighbouring frames
+                        pv[x, y] = pv[y, x] = robust_rms(np.diff(r))**2 / 2
+            var = np.full(nst, np.nan)
+            for i in idx:
+                o = idx[idx != i]
+                est = [(pv[i, k] + pv[i, l] - pv[k, l]) / 2 for a_, k in enumerate(o) for l in o[a_ + 1:]]
+                var[i] = np.median(est)
+            return var, pv
+
+        def binned_rms(r):
+            """RMS of the light curve r averaged in ~20 time bins (frames in time order).
+            Frame-to-frame noise averages away; eclipses and trends don't."""
+            order = np.argsort(jd)
+            x = r[order]; x = x[np.isfinite(x)]
+            nb = max(3, len(x) // 20)
+            k = len(x) // nb
+            if k < 4:
+                return np.nan
+            means = x[:k * nb].reshape(k, nb).mean(axis=1)
+            return np.std(means / np.median(means))
+
+        checks = nst >= 3 and nfr >= self.MIN_FRAMES_FOR_CHECKS
+        if not checks and verbose:
+            print(f"Comparison stars: {nst} star(s), {nfr} frames - too few to check them; "
+                  f"plain sum used")
+        # The whole-night check only looks at the clearer half of the night: a bad star
+        # (variable, on a bad column) is bad on clear frames too, while patchy cloud,
+        # which makes good stars in different parts of the field disagree, isn't.
+        transp = np.nanmedian(n, axis=0)
+        clear = transp >= np.nanmedian(transp)
+        if clear.sum() < self.MIN_FRAMES_FOR_CHECKS:
+            clear = np.ones(nfr, bool)
+        phot = np.nanmedian(np.where(use[:, clear], s[:, clear], np.nan)**2, axis=1)   # photon-noise variance
+        if checks:
+            # 2. whole-night check, dropping the worst star and re-checking
+            while True:
+                idx = np.flatnonzero(keep)
+                var, pv = own_variance(keep)
+                # extra scatter shared by all the stars (median, so one bad star can't set it)
+                floor2 = np.median(np.maximum(var[idx] - phot[idx], 0.0))
+                excess = np.sqrt(np.maximum(var, 0) / (phot + floor2))
+                worst = idx[np.nanargmax(excess[idx])]
+                # ...and it must disagree with EVERY other star: a good star in a different
+                # cloud patch from most of the others still agrees with its neighbours there
+                pv_all = own_variance(np.ones(nst, bool))[1]     # pairs with every star, dropped ones too,
+                pair_excess = min(np.sqrt(pv_all[worst, k] / (phot[worst] + phot[k] + 2 * floor2))
+                                  for k in range(nst) if k != worst)   # so one drop can't cascade
+                if keep.sum() > 2 and excess[worst] > self.comp_rms_cut and pair_excess > self.comp_rms_cut / 2:
+                    keep[worst] = False
+                    notes.append(f"star {comps[worst]} dropped: {excess[worst]:.1f}x the expected scatter")
+                    continue
+                break
+        w = np.where(keep, w, 0.0)
+
+        # Slower variation (an eclipse, a trend), from the light curve averaged in ~20 time
+        # bins (frame-to-frame noise averages away, eclipses and trends don't). Patchy cloud
+        # and colour-dependent extinction (stars of different colour drift apart as the
+        # airmass changes) also cause slow wandering, but in ALL the stars. So a star is
+        # dropped only if it wanders by more than comp_var_limit against every other star
+        # AND by over 3x as much as the other stars wander among themselves; otherwise,
+        # if it wanders by more than comp_var_limit, it is only warned about.
+        warnings_ = []
+        if checks:
+            def wander_of(i):
+                vals = []
+                for k in range(nst):               # every star as a witness, dropped ones too
+                    if k != i:
+                        with np.errstate(invalid='ignore', divide='ignore'):
+                            vals.append(binned_rms(n[i] / n[k]))
+                return np.nanmin(vals) if np.any(np.isfinite(vals)) else np.nan
+            while True:
+                idx = np.flatnonzero(keep)
+                wv = np.array([wander_of(i) if keep[i] else np.nan for i in range(nst)])
+                if not np.any(np.isfinite(wv)):
+                    break
+                worst = int(np.nanargmax(wv))
+                rest = idx[idx != worst]
+                typical = np.nanmedian([binned_rms(n[x] / n[y]) for a_, x in enumerate(rest)
+                                        for y in rest[a_ + 1:]]) if len(rest) >= 2 else np.nan
+                if (keep.sum() > 2 and wv[worst] > self.comp_var_limit
+                        and np.isfinite(typical) and wv[worst] > 3 * typical):
+                    keep[worst] = False
+                    notes.append(f"star {comps[worst]} dropped: its light curve varies slowly by "
+                                 f"{100 * wv[worst]:.1f}% (rms, time-binned), {wv[worst] / typical:.0f}x "
+                                 f"as much as the other stars")
+                    continue
+                break
+            for i in np.flatnonzero(keep):
+                if wv[i] > self.comp_var_limit:
+                    warnings_.append(f"star {comps[i]} varies slowly by {100 * wv[i]:.1f}% (rms, time-binned) "
+                                     f"against every other star, but so do the others (clouds or colour?); "
+                                     f"kept. Drop it with exclude/--exclude if it's variable")
+            w = np.where(keep, w, 0.0)
+
+        # 4. per-frame clipping: on each frame, a star is left out if its ratio to EVERY
+        #    other star used on that frame is more than comp_frame_clip sigma from that
+        #    pair's usual ratio (sigma = the pair's real spread over the night, bad
+        #    stretches included). A cosmic ray or satellite makes one star disagree with
+        #    all the others; patchy cloud leaves stars agreeing with their neighbours.
+        #    Worst offender first, then the frame is re-checked.
+        used = use & keep[:, None]
+        clipped = {}
+        if checks:
+            kidx = np.flatnonzero(keep)
+            pair_usual, pair_sig = {}, {}
+            for x in kidx:
+                for y in kidx:
+                    if x < y:
+                        with np.errstate(invalid='ignore', divide='ignore'):
+                            r = n[x] / n[y]
+                        m_ = np.nanmedian(r)
+                        sig = sigma_clipped_stats(r / m_, sigma=self.comp_frame_clip, maxiters=5)[2]
+                        pair_usual[x, y], pair_sig[x, y] = m_, sig
+                        pair_usual[y, x], pair_sig[y, x] = 1 / m_, sig
+            for j in range(nfr):
+                while used[:, j].sum() > 2:
+                    cand = np.flatnonzero(used[:, j])
+                    zmin = np.empty(len(cand))
+                    for a_, i in enumerate(cand):
+                        zmin[a_] = min(abs(n[i, j] / n[k, j] / pair_usual[i, k] - 1) / pair_sig[i, k]
+                                       for k in cand if k != i)
+                    a_ = int(np.nanargmax(zmin))
+                    if zmin[a_] > self.comp_frame_clip:
+                        used[cand[a_], j] = False
+                        clipped[comps[cand[a_]]] = clipped.get(comps[cand[a_]], 0) + 1
+                    else:
+                        break
+
+        # the ensemble, scaled to the summed median fluxes of the stars kept
+        ww = np.where(used, w[:, None], 0.0)
+        sw = ww.sum(axis=0)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            ens = np.sum(ww * np.nan_to_num(n), axis=0) / sw
+            ens_err = np.sqrt(np.sum(ww**2 * np.nan_to_num(s)**2, axis=0)) / sw
+        scale = med[keep].sum()
+        used_str = [','.join(str(comps[i]) for i in np.flatnonzero(used[:, j])) for j in range(nfr)]
+
+        if verbose and checks:
+            for wmsg in warnings_:
+                print('Comparison stars: WARNING ' + wmsg)
+            if not notes and not clipped and not warnings_:
+                print(f"Comparison stars: all {nst} behaved (no star dropped or clipped)")
+            for note in notes:
+                print('Comparison stars: ' + note)
+            if clipped:
+                print('Comparison stars: left out of single frames: ' + ', '.join(
+                    f"star {k} on {v} frame{'s' if v > 1 else ''}" for k, v in sorted(clipped.items())))
+        return ens * scale, ens_err * scale, used_str
+
+    def _photometry(self, filt, mode,
+                    save=True,
+                    plot=True,
+                    save_ref_star_coords=False,
+                    display_apertures=False,
+                    HJD=False,
+                    use_hdr_ap=False,
+                    large_ap=False,
+                    errorshow=True,
+                    title=None,
+                    non_sidereal=False):
+        """The photometry loop behind perform_phot ('phot'), perform_var_fwhm_phot
+        ('var_fwhm') and find_mags ('mags'); see _MODES for how they differ."""
+        m = self._MODES[mode]
+        images = self._load_images(filt)
+        if not images:
+            raise FileNotFoundError(f"No images for filter {filt}")
+        ref = self.ref_image or images[0]
+        hdr = self._read_header(ref)
+        wcs = WCS(hdr)
+        # convert pix->world->pix for all (comparison stars' sky positions, from the reference frame)
+        coords = [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
+        comp_coords = list(coords)
+        # add the target star to the list
+        if self.target_name is None:
+            try:
+                target_name = hdr['BLKNAME']
+            except KeyError:
+                target_name = hdr['OBJECT']
+            print('Target Name:', target_name)
+        else:
+            target_name = self.target_name
+            print('Target Name:', target_name)
+        # Convert the target coordinates to degrees
+        if not non_sidereal:
+            ra, dec = self._target_radec(target_name)
+            coords = [(ra, dec)] + coords
+        else:
+            # Moving target: its position at every frame's mid-exposure (UTC), in one query
+            ephem = self._horizons_radec([self._mid_time(self._read_header(im)).jd for im in images])
+        all_results = []
+
+        # Loop over each image file
+        for im in images:
+            hdr = self._read_header(im)
+            exptime = hdr['EXPTIME']
+            jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
+            if non_sidereal:
+                ra, dec = ephem[jd]
+                print('Target RA:', ra)
+                print('Target Dec:', dec)
+                coords = [(ra, dec)] + comp_coords
+            data = self._get_data(im)
+            wcs = WCS(hdr)
+            xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
+            if save_ref_star_coords:
+                # Sky positions of the target and comparison stars, as <title>_ref_star_coords.csv
+                star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
+                name = (title if title is not None else str(target_name).replace(' ', '_')) + '_ref_star_coords.csv'
+                star_list_saving.to_csv(self.file_dir + '/' + name, index=False)
+                print('Saving reference star coordinates to', name)
+            if HJD:
+                jd = self._bjd_tdb(hdr, SkyCoord(*coords[0], unit='deg'))  # HJD flag now returns BJD_TDB
+            if mode == 'var_fwhm':
+                ap_r, an_i, an_o = self._var_fwhm_apertures(im, xy, data, title)
+            file_results = {'file': im, 'Julian_Date': jd}
+            sigclip = SigmaClip(sigma=3., maxiters=10)
+            skip_file = False
+            saturated_stars, negative_star = [], None
+            # Begin WCS Check:
+            try:
+                header=self._read_header(im)
+                wcs = WCS(header)
+                # If WCS has no celestial axes, this will fail
+                if not wcs.has_celestial:
+                    raise ValueError("No celestial WCS")
+                # Try a world → pixel transform as a functional test
+                x1, y1 = wcs.all_world2pix(ra,dec,0)
+                # Catch NaNs
+                if not (x1 == x1 and y1 == y1):
+                    raise ValueError("NaN pixel coordinates")
+            except Exception:
+                print("WCS Failure; skipping file: ", im)
+                skip_file=True
+                continue
+
+            # Aperture and annulus radii (var_fwhm: from the FWHM, above)
+            if mode != 'var_fwhm':
+                if use_hdr_ap:   # the FWHM apertures from perform_var_fwhm_phot
+                    ap_r = int(self._frame_value(title, im, hdr, 'AP_R'))
+                    an_i = int(self._frame_value(title, im, hdr, 'AN_R1'))
+                    an_o = int(self._frame_value(title, im, hdr, 'AN_R2'))
+                else:
+                    ap_r = self.ap_radius
+                    an_i = self.an_inner
+                    an_o = self.an_outer
+                if large_ap:
+                    fwhm = self._frame_value(title, im, hdr, 'AP_FWHM', default=np.nan)
+                    ap_r, an_i, an_o = self._large_apertures(fwhm, ap_r, an_i, an_o, large_ap)
+
+            # Measure each star
+            for i, (x, y) in enumerate(xy):
+                x, y, source_sum, error, bkg_sum, saturated, negative = self._measure_star(
+                    data, hdr, im, i, x, y, ap_r, an_i, an_o, sigclip, m['recenter_msg'])
+                if saturated:
+                    skip_file = True
+                    saturated_stars.append(i)
+                if negative:
+                    skip_file = True
+                    negative_star = i
+                    break
+
+                if m['magnitudes']:
+                    # Turn into a calibrated magnitude
+                    hdr = self._read_header(im)
+                    try:
+                        scale = self._frame_value(title, im, hdr, 'SCALE')
+                    except KeyError:
+                    #    If the scale is not found (run calc_ap_ratio first), set it to 1
+                        scale = 1.0
+                        print('Scale (aperture correction) not found, using default value of 1.0')
+                    try:
+                        zpmag = hdr['ZMAG']
+                        zpmag_err = hdr['ZMAGERR']
+                        source_mag = -2.5 * np.log10(scale*source_sum / exptime)
+                        source_mag_cor = source_mag + zpmag
+                        source_mag_err = 1.0857 * error / source_sum
+                        source_mag_cor_err = np.sqrt(source_mag_err**2 + zpmag_err**2)
+                        file_results[f'star_{i}_mag'] = source_mag_cor
+                        file_results[f'star_{i}_mag_error'] = source_mag_cor_err
+                    except KeyError:
+                        # If the zero point magnitude or zero point error is not found in the header, skip this file
+                        print('Zero point magnitude or error not found in header of ', im)
+
+                # Store the results with dynamic column names
+                file_results[f'star_{i}_x'] = x
+                file_results[f'star_{i}_y'] = y
+                file_results[f'star_{i}_flux'] = source_sum
+                file_results[f'star_{i}_error'] = error
+                file_results[f'star_{i}_background'] = bkg_sum
+
+            # Optionally, display the image with the apertures and annuli (set flag to True)
+            # This is useful for checking the positions of the stars are correct
+            if display_apertures:
+                if m['big_display']:
+                    # set the figure size to be 10x10 inches
+                    plt.figure(figsize=(10, 10))
+                plt.imshow(data, vmin=np.percentile(data, 5), vmax=np.percentile(data, 99), cmap='viridis')
+                for (x, y) in self.star_list_pix:
+                    aperture = CircularAperture((x, y), r=ap_r)
+                    annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
+                    aperture.plot(color='blue', lw=1.5)
+                    annulus_aperture.plot(color='red', lw=1.5)
+                plt.show()
+
+            # Drop frames with a saturated star or a negative flux
+            if m['drop_bad_frames'] and skip_file:
+                print(f"Skipping {im} due to {self._skip_reason(saturated_stars, negative_star)}, "
+                      f"image should be inspected.")
+                continue
+            all_results.append(file_results)
+
+        if mode == 'var_fwhm':
+            self._save_frame_table(title)
+
+        # Convert the results to a DataFrame and add the relative fluxes
+        results_df = self._relative_fluxes(pd.DataFrame(all_results), verbose=(save or plot) and mode != 'mags')
 
         # Save the results to a CSV file
         if save:
-            results_df.to_csv(self.file_dir + 'Results_' + filt + '.csv', index=False)
+            results_df.to_csv(self.file_dir + '/' + title + m['results'] + filt + '.csv', index=False)
 
-        if plot:
+        if plot and m['can_plot']:
             #Plot the relative flux
-            #plt.plot(results_df['Julian_Date'], results_df['target_rel_flux'], 'o')
-            plt.errorbar(results_df['Julian_Date'], results_df['target_rel_flux'], yerr=results_df['target_relerror'], fmt='o')
+            if errorshow:
+                plt.errorbar(results_df['Julian_Date'], results_df['target_rel_flux'], yerr=results_df['target_relerror'], fmt='o')
+            else:
+                plt.scatter(results_df['Julian_Date'], results_df['target_rel_flux'])
             plt.xlabel('Julian Date')
             plt.ylabel('Relative Flux')
             plt.show()
-
         # Return the results DataFrame
-        return results_df
+        return results_df if m['returns_table'] else None
 
-
+    def perform_phot(self, filt,
+                     save=True,
+                     plot=True,
+                     save_ref_star_coords=False,
+                     display_apertures=False,
+                     HJD = False,
+                     use_hdr_ap = False,
+                     large_ap = False,
+                     errorshow = True,
+                     title = None,
+                     non_sidereal = False):
+        '''
+        Perform relative photometry on a set of images, with the configured
+        apertures (or, with use_hdr_ap, the FWHM apertures from perform_var_fwhm_phot,
+        read from <title>FrameInfo.csv, or the header for frames from older runs). large_ap (for
+        calc_ap_ratio) = a multiple of the FWHM, at least 3 (True means 4): the aperture
+        becomes large_ap x FWHM, with its own sky ring just outside it.
+        By default the code will save to a csv file and plot results, this can be turned off with flags
+        '''
+        return self._photometry(filt, 'phot', save=save, plot=plot,
+                                save_ref_star_coords=save_ref_star_coords,
+                                display_apertures=display_apertures, HJD=HJD,
+                                use_hdr_ap=use_hdr_ap, large_ap=large_ap,
+                                errorshow=errorshow, title=title, non_sidereal=non_sidereal)
 
     def find_fwhm(self, image, positions, size=30, data=None):
         """
@@ -761,299 +965,33 @@ class PhotometryPipeline:
         for images with focus issues
         may also work for windy or bouncy images
         THIS IS THE WORKHORSE FUNCTION FOR PHOTOMETRY, IT WILL DO THE WORK OF THE OTHER TWO FUNCTIONS
+        (apertures from each frame's FWHM, recorded in <title>FrameInfo.csv as AP_R, AN_R1, AN_R2)
         '''
-        images = self._load_images(filt)
-        if not images:
-            raise FileNotFoundError(f"No images for filter {filt}")
-        ref = self.ref_image or images[0]
-        hdr = self._read_header(ref)
-        wcs = WCS(hdr)
-        # convert pix->world->pix for all
-        coords = [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-        # add the target star to the list
-        if self.target_name is None:
-            try:
-                target_name = hdr['BLKNAME']
-            except KeyError:
-                target_name = hdr['OBJECT']
-            print('Target Name:', target_name)
-        else:
-            target_name = self.target_name
-            print('Target Name:', target_name)
-        # Convert the target coordinates to degrees
-        if not non_sidereal:
-            Simbad.add_votable_fields('pmra', 'pmdec')
-            result = Simbad.query_object(target_name)
-            target = SkyCoord(
-                ra=result['ra'][0],
-                dec=result['dec'][0],
-                unit=(u.deg, u.deg),
-                pm_ra_cosdec=result['pmra'][0]*u.mas/u.yr,
-                pm_dec=result['pmdec'][0]*u.mas/u.yr,
-                obstime=Time('J2000.0'),
-                frame='icrs'
-            )
-            target = target.apply_space_motion(new_obstime=Time(datetime.now().isoformat()))
-            ra = target.ra.deg
-            dec = target.dec.deg
-            print('Target RA:', ra)
-            print('Target Dec:', dec)
-            coords = [(ra, dec)] + coords
-        all_results = []
+        return self._photometry(filt, 'var_fwhm', save=save, plot=plot,
+                                save_ref_star_coords=save_ref_star_coords,
+                                display_apertures=display_apertures,
+                                errorshow=errorshow, title=title, non_sidereal=non_sidereal)
 
-        # Loop over each image file
-        for im in images:
-            hdr = self._read_header(im)
-            exptime = hdr['EXPTIME']
-            jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
-            if non_sidereal:
-                non_sid_obj=Horizons(id=non_sid_id, location=non_sid_loc, epochs=jd)
-                eph=non_sid_obj.ephemerides()
-                ra=eph['RA'][0]
-                dec=eph['DEC'][0]
-                print('Target RA:', ra)
-                print('Target Dec:', dec)
-                coords = [(ra, dec)] + [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-            data = self._get_data(im)
-            wcs = WCS(hdr)
-            xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
-            if save_ref_star_coords:
-                star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
-                target_name = target_name.replace(' ', '_')
-                star_list_saving.to_csv(self.file_dir + '/' + title + '_ref_star_coords.csv', index=False)
-                print('Saving reference star coordinates to', title + '_ref_star_coords.csv')
-
-            fwhm = self.find_fwhm(im, positions = xy, size = 30, data = data)
-            medianfwhm = np.median(fwhm)
-
-            aperture_radius = max(self.ap_radius, medianfwhm)  # Radius of the aperture
-            annulus_inner_radius = max(self.an_inner, (medianfwhm*3))  # Inner radius of the annulus
-            annulus_outer_radius = max(self.an_outer, annulus_inner_radius+5)  # Outer radius of the annulus
-            aperture_radius = int(aperture_radius)
-            annulus_inner_radius = int(annulus_inner_radius)
-            annulus_outer_radius = int(annulus_outer_radius)
-
-            if aperture_radius > 20:
-                print(f"Warning: Aperture radius {aperture_radius} is larger than 20 pixels. Check the image {im}.")
-                # aperture_radius = 20
-                # annulus_inner_radius = 25
-                # annulus_outer_radius = 30
-
-            # Write aperture and annulus parameters to the header
-
-            update_image_header(im, {
-                'AP_R':  (aperture_radius,      'Variable FWHM aperture radius'),
-                'AN_R1': (annulus_inner_radius, 'Variable FWHM annulus inner radius'),
-                'AN_R2': (annulus_outer_radius, 'Variable FWHM annulus outer radius'),
-            })
-
-            file_results = {'file': im, 'Julian_Date': (jd)}
-
-            # Stats for sigma clipping
-            sigclip = SigmaClip(sigma=3., maxiters=10)
-            skip_file = False
-            # Begin WCS Check:
-            try:
-                header=self._read_header(im)
-                wcs = WCS(header)
-                # If WCS has no celestial axes, this will fail
-                if not wcs.has_celestial:
-                    raise ValueError("No celestial WCS")
-                # Try a world → pixel transform as a functional test
-                x1, y1 = wcs.all_world2pix(ra,dec,0)
-                # Catch NaNs
-                if not (x1 == x1 and y1 == y1):
-                    raise ValueError("NaN pixel coordinates")
-            except Exception:
-                print("WCS Failure; skipping file: ", im)
-                skip_file=True
-                continue
-            # Perform aperture photometry for each star
-            for i, (x, y) in enumerate(xy):
-                ap = CircularAperture((x, y), r=aperture_radius)
-                an = CircularAnnulus((x, y), r_in=annulus_inner_radius, r_out=annulus_outer_radius)
-
-
-                # Begin Saturation Check
-                mask = ap.to_mask(method='center')
-                cutout = mask.cutout(data)
-                ap_pixels = cutout[mask.data.astype(bool)]
-                # Check for saturation
-                if np.any(ap_pixels > 60000):
-                    print(f"Saturated pixel found in {im}!")
-                    skip_file = True
-
-
-                bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                #ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                ap_stats = ApertureStats(data, ap)
-
-                # Recentroid the aperture
-                if bkg_stats.median > ap_stats.mean:
-                    print("Backround is higher than the star, recentering")
-                    an = CircularAnnulus((x, y), r_in=annulus_inner_radius+10, r_out=annulus_outer_radius+10)
-                    bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                x0, y0 = x, y
-                try:
-                    # Background-subtract only a cutout around the star (it just has to hold the
-                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
-                    cx0 = max(int(round(float(x))) - 30, 0)
-                    cy0 = max(int(round(float(y))) - 30, 0)
-                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
-                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
-                    if np.isnan(x) or np.isnan(y):
-                        raise ValueError
-                except Exception:
-                    print(f"  → centroid failed for star {i} on image {im}, trying again")
-                    x, y = x0, y0
-                    ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                    x, y = ap_stats.centroid
-                # try:
-                #     x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                #     if np.isnan(x) or np.isnan(y):
-                #         raise ValueError
-                #     x, y = float(x), float(y)
-                # except Exception:
-                #     x, y = x0, y0
-
-
-                aperture = CircularAperture((x, y), r=aperture_radius)
-                annulus_aperture = CircularAnnulus((x, y), r_in=annulus_inner_radius, r_out=annulus_outer_radius)
-
-                # Perform aperture photometry
-                phot_table = aperture_photometry(data, aperture)
-                bkgstats = ApertureStats(data, annulus_aperture, sigma_clip=sigclip)
-
-                # Calculate the background in the annulus
-                bkg_mean = bkgstats.mean
-                bkg_sum = bkg_mean * aperture.area
-
-                # Subtract the pedestal from the background for the error calculation
-                pedestal = hdr.get('PEDESTAL',0)
-                bkg_mean_nopedestal = bkg_mean-pedestal
-                bkg_sum_nopedestal = bkg_mean_nopedestal * aperture.area
-
-
-                # Subtract the background from the aperture photometry
-                source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
-
-                # Check if the  is negative and skip if it is
-                if source_sum < 0:
-                    print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
-                          f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                          f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
-                          f"gain={self.gain}")
-                    skip_file = True
-                    break
-                # if source_sum < 0:
-                #     print(f"Skipping {im} due to negative , image should be inspected.")
-                #     skip_file = True
-                #     break
-
-                # if source_sum < 0:
-                #     source_sum = 0.000001
-                #     print(f" for {im} is negative, setting to 0.000001")
-
-                # Error calculation (Poisson noise + background noise + read noise)
-                error = np.sqrt((phot_table['aperture_sum'][0]-pedestal*aperture.area)*self.gain + ((aperture.area)/annulus_aperture.area)*bkg_sum_nopedestal*self.gain + aperture.area*self.rdnoise**2 + aperture.area**2/annulus_aperture.area*self.rdnoise**2)
-
-                # Optionally turn into a magnitude (not used here but useful for reference)
-                source_mag = -2.5 * np.log10(source_sum / exptime)
-                source_mag_err = 1.0857 * error / source_sum
-
-                # Store the results with dynamic column names
-                file_results[f'star_{i}_x'] = x
-                file_results[f'star_{i}_y'] = y
-                file_results[f'star_{i}_flux'] = source_sum
-                file_results[f'star_{i}_error'] = error
-                file_results[f'star_{i}_background'] = bkg_sum
-
-            # Optionally, display the image with the apertures and annuli (set flag to True)
-            # This is useful for checking the positions of the stars are correct
-            if display_apertures:
-                # Make a cutout plot of stars
-
-                # set the figure size to be 10x10 inches
-                plt.figure(figsize=(10, 10))
-                plt.imshow(data, vmin=np.percentile(data, 5), vmax=np.percentile(data, 99), cmap='viridis')
-                for (x, y) in self.star_list_pix:
-                    aperture = CircularAperture((x, y), r=aperture_radius)
-                    annulus_aperture = CircularAnnulus((x, y), r_in=annulus_inner_radius, r_out=annulus_outer_radius)
-                    aperture.plot(color='blue', lw=1.5)
-                    annulus_aperture.plot(color='red', lw=1.5)
-                plt.show()
-
-            # Append the results for this file to the list of all results
-            if skip_file:
-                print(f"Skipping {im} due to negative source sum on star {i}, image should be inspected.")
-                continue
-            else:
-                # Append the results for this file to the list of all results
-                all_results.append(file_results)
-
-        # Convert the results to a DataFrame for easy analysis
-        results_df = pd.DataFrame(all_results)
-
-        # Rename the columns to remove the 'star_0_' prefix for the first star
-        # and replace it with 'target_' for clarity
-        results_df.rename(
-        columns=lambda c: c.replace("star_0_", "target_")
-        if c.startswith("star_0_") else c,
-        inplace=True
-        )
-
-        # add all the comparison stars together
-        results_df['total_flux'] = results_df['star_1_flux'] + results_df['star_2_flux'] + results_df['star_3_flux'] + results_df['star_4_flux']+ results_df['star_5_flux']
-
-        # calculate the relative flux of the target star
-        results_df['target_rel_flux']=results_df['target_flux']/results_df['total_flux']
-
-        # calculate the relative flux of the comparison stars
-        for i in range(1,6):
-            results_df[f'star_{i}_relflux'] = results_df[f'star_{i}_flux']/results_df['total_flux']
-
-        # calculate the error on the total flux
-        total_flux_err = np.sqrt(results_df['star_1_error']**2 + results_df['star_2_error']**2 + results_df['star_3_error']**2 + results_df['star_4_error']**2 + results_df['star_5_error']**2)
-
-        #calculate the error on the relative flux
-        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2))
-
-        # Normalize the relative flux
-        mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
-        results_df['norm_target_rel_flux'] = results_df['target_rel_flux']/mean_rel_flux
-        results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/mean_rel_flux
-
-        # Save the results to a CSV file
-        if save:
-            results_df.to_csv(self.file_dir + "/"  + title + 'Results_' + filt + '.csv', index=False)
-
-        if plot:
-            #Plot the relative flux
-            #plt.plot(results_df['Julian_Date'], results_df['target_rel_flux'], 'o')
-            if errorshow:
-                plt.errorbar(results_df['Julian_Date'], results_df['target_rel_flux'], yerr=results_df['target_relerror'], fmt='o')
-            else:
-                plt.scatter(results_df['Julian_Date'], results_df['target_rel_flux'])
-            plt.xlabel('Julian Date')
-            plt.ylabel('Relative Flux')
-            plt.show()
-
-        # Return the results DataFrame
-        return results_df
-
-    def calc_ap_ratio(self, filt, larger_ap, mean=True, median=False, title = None):
+    def calc_ap_ratio(self, filt, larger_ap=None, mean=True, median=False, title = None, non_sidereal = False,
+                      large_fwhm = 4):
         '''
         Calculate the ratio of fluxes between a larger and smaller aperture for a given filter.
         Neccessary if you are going to convert from relative flux to magnitudes.
+        The larger aperture is large_fwhm x FWHM (default 4, never below 3), with its own sky ring
+        just outside it. larger_ap (an old fixed radius in px) is no longer used.
         '''
-        # Try to see if AP_R, AN_R1, and AN_R2 are in the header of self
-        df_small = self.perform_phot(filt, save=False, plot=False, use_hdr_ap=True, large_ap=False, title = title)
-        df_large = self.perform_phot(filt, save=False, plot=False, use_hdr_ap=True, large_ap=True, title = title)
+        if larger_ap is not None and not getattr(self, '_larger_ap_noted', False):
+            print(f"calc_ap_ratio: larger_ap={larger_ap} is no longer used; "
+                  f"the larger aperture is {max(3, large_fwhm):g} x FWHM")
+            self._larger_ap_noted = True
+        # Uses AP_R, AN_R1, AN_R2 (and AP_FWHM) from the frame table (<title>FrameInfo.csv)
+        df_small = self.perform_phot(filt, save=False, plot=False, use_hdr_ap=True, large_ap=False, title = title, non_sidereal = non_sidereal)
+        df_large = self.perform_phot(filt, save=False, plot=False, use_hdr_ap=True, large_ap=large_fwhm, title = title, non_sidereal = non_sidereal)
 
         df = df_small.merge(df_large, on='file', suffixes=('_small','_large'))
-        ratio_cols = [f'star_{i}_flux_ratio' for i in range(1,6)]
-        for i in range(1,6):
+        comps = self._comp_numbers(df_small)
+        ratio_cols = [f'star_{i}_flux_ratio' for i in comps]
+        for i in comps:
             df[f'star_{i}_flux_ratio'] = (
                 df[f'star_{i}_flux_large'] / df[f'star_{i}_flux_small']
             )
@@ -1066,270 +1004,29 @@ class PhotometryPipeline:
             df['mean_ratio'] = df[ratio_cols].mean(axis=1)
             df['mean_error'] = df[ratio_cols].std(axis=1)
             for fn, scale, err in zip(df['file'], df['mean_ratio'], df['mean_error']):
-                update_image_header(fn, {
-                    'SCALE':  (scale, 'Photometric scale factor'),
-                    'SC_ERR': (err,   'Scale error (std of ratios)'),
-                })
+                self._set_frame_info(title, fn, SCALE=float(scale), SC_ERR=float(err))
+            self._save_frame_table(title)
 
         if median:
             df['median_ratio'] = df[ratio_cols].median(axis=1)
             df['median_error'] = df[ratio_cols].std(axis=1)
             for fn, scale, err in zip(df['file'], df['median_ratio'], df['median_error']):
-                update_image_header(fn, {
-                    'SCALE':  (scale, 'Photometric scale factor'),
-                    'SC_ERR': (err,   'Scale error (std of ratios)'),
-                })
+                self._set_frame_info(title, fn, SCALE=float(scale), SC_ERR=float(err))
+            self._save_frame_table(title)
 
         return df
 
 
-    def find_mags(self, filt, save = True, save_ref_star_coords = False, display_apertures = False, HJD = False, use_hdr_ap = True, title = None):
+    def find_mags(self, filt, save = True, save_ref_star_coords = False, display_apertures = False, HJD = False, use_hdr_ap = True, title = None, non_sidereal = False):
         '''
         Find the apparent magnitudes of the stars in the image
         Can only be done after you have done the photometry and the aperture ratio has been calculated
+        (uses SCALE from <title>FrameInfo.csv and ZMAG/ZMAGERR from the header;
+        saves <title>Results_Cal_<filt>.csv)
         '''
-        images = self._load_images(filt)
-        if not images:
-            raise FileNotFoundError(f"No images for filter {filt}")
-        ref = self.ref_image or images[0]
-        hdr = self._read_header(ref)
-        wcs = WCS(hdr)
-        # convert pix->world->pix for all
-        coords = [wcs.all_pix2world(x, y, 0) for x, y in self.star_list_pix]
-        # add the target star to the list
-        if self.target_name is None:
-            try:
-                target_name = hdr['BLKNAME']
-            except KeyError:
-                target_name = hdr['OBJECT']
-            print('Target Name:', target_name)
-        else:
-            target_name = self.target_name
-            print('Target Name:', target_name)
-        # Convert the target coordinates to degrees
-        Simbad.add_votable_fields('pmra', 'pmdec')
-        result = Simbad.query_object(target_name)
-        target = SkyCoord(
-            ra=result['ra'][0],
-            dec=result['dec'][0],
-            unit=(u.deg, u.deg),
-            pm_ra_cosdec=result['pmra'][0]*u.mas/u.yr,
-            pm_dec=result['pmdec'][0]*u.mas/u.yr,
-            obstime=Time('J2000.0'),
-            frame='icrs'
-        )
-        target = target.apply_space_motion(new_obstime=Time(datetime.now().isoformat()))
-        ra = target.ra.deg
-        dec = target.dec.deg
-        print('Target RA:', ra)
-        print('Target Dec:', dec)
-        coords = [(ra, dec)] + coords
-        all_results = []
-        for im in images:
-            data = self._get_data(im)
-            hdr = self._read_header(im)
-            wcs = WCS(hdr)
-            xy = [wcs.all_world2pix(ra, dec, 0) for ra, dec in coords]
-            if save_ref_star_coords:
-                star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
-                target_name = target_name.replace(' ', '_')
-                star_list_saving.to_csv(self.file_dir + '/' + target_name + '_ref_star_coords.csv', index=False)
-                print('Saving reference star coordinates to', + target_name + '_ref_star_coords.csv')
-            if HJD:
-                exptime = hdr['EXPTIME']
-                jd = self._bjd_tdb(hdr, SkyCoord(*coords[0], unit='deg'))  # HJD flag now returns BJD_TDB
-            else:
-                exptime = hdr['EXPTIME']
-                jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
-            file_results = {'file': im, 'Julian_Date': jd}
-            sigclip = SigmaClip(sigma=3., maxiters=10)
-            skip_file = False
-            # Begin WCS Check:
-            try:
-                header=self._read_header(im)
-                wcs = WCS(header)
-                # If WCS has no celestial axes, this will fail
-                if not wcs.has_celestial:
-                    raise ValueError("No celestial WCS")
-                # Try a world → pixel transform as a functional test
-                x1, y1 = wcs.all_world2pix(ra,dec,0)
-                # Catch NaNs
-                if not (x1 == x1 and y1 == y1):
-                    raise ValueError("NaN pixel coordinates")
-            except Exception:
-                print("WCS Failure; skipping file: ", im)
-                skip_file=True
-                continue
-            for i, (x, y) in enumerate(xy):
-                if use_hdr_ap:
-                    ap_r = hdr['AP_R']
-                    an_i = hdr['AN_R1']
-                    an_o = hdr['AN_R2']
-                else:
-                    ap_r = self.ap_radius
-                    an_i = self.an_inner
-                    an_o = self.an_outer
-                ap = CircularAperture((x, y), r=ap_r)
-                an = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
-                # Begin Saturation Check
-                mask = ap.to_mask(method='center')
-                cutout = mask.cutout(data)
-                ap_pixels = cutout[mask.data.astype(bool)]
-                # Check for saturation
-                if np.any(ap_pixels > 60000):
-                    print(f"Saturated pixel found in {im}!")
-                    skip_file = True
-                bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                #ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                ap_stats = ApertureStats(data, ap)
-
-                # Recentroid the aperture
-                if bkg_stats.median > ap_stats.mean:
-                    print("Backround too high, recentroiding")
-                    an = CircularAnnulus((x, y), r_in=an_i+10, r_out=an_o+10)
-                    bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
-                x0, y0 = x, y
-                try:
-                    # Background-subtract only a cutout around the star (it just has to hold the
-                    # 25x25 centroid box) instead of the whole frame; same centroid, much faster
-                    cx0 = max(int(round(float(x))) - 30, 0)
-                    cy0 = max(int(round(float(y))) - 30, 0)
-                    sub = data[cy0:cy0 + 61, cx0:cx0 + 61] - bkg_stats.median
-                    xc, yc = centroid_sources(sub, float(x) - cx0, float(y) - cy0, box_size=(25,25), centroid_func=centroid_2dg)
-                    x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
-                    if np.isnan(x) or np.isnan(y):
-                        raise ValueError
-                except Exception:
-                    print(f"  → centroid failed for star {i} on image {im}, trying again")
-                    x, y = x0, y0
-                    ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
-                    x, y = ap_stats.centroid
-                # try:
-                #     x, y = centroid_sources(sub, x, y, box_size=(25,25), centroid_func=centroid_2dg)
-                #     if np.isnan(x) or np.isnan(y):
-                #         raise ValueError
-                #     x, y = float(x), float(y)
-                # except Exception:
-                #     x, y = x0, y0
-
-
-                aperture = CircularAperture((x, y), r=ap_r)
-                annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
-
-                # Perform aperture photometry
-                phot_table = aperture_photometry(data, aperture)
-                bkgstats = ApertureStats(data, annulus_aperture, sigma_clip=sigclip)
-
-                # Calculate the background in the annulus
-                bkg_mean = bkgstats.mean
-                bkg_sum = bkg_mean * aperture.area
-
-                # Subtract the pedestal from the background for the error calculation
-                pedestal = hdr.get('PEDESTAL',0)
-                bkg_mean_nopedestal = bkg_mean-pedestal
-                bkg_sum_nopedestal = bkg_mean_nopedestal * aperture.area
-
-                # Subtract the background from the aperture photometry
-                source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
-
-                # Check if the  is negative and skip if it is
-                if source_sum < 0:
-                    print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
-                          f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                          f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
-                          f"gain={self.gain}")
-                    skip_file = True
-                    break
-                # if source_sum < 0:
-                #     print(f"Skipping {im} due to negative , image should be inspected.")
-                #     skip_file = True
-                #     break
-
-                # if source_sum < 0:
-                #     source_sum = 0.000001
-                #     print(f"Source sum for {im} is negative, setting to 0.000001")
-
-                # Error calculation (Poisson noise + background noise + read noise)
-                error = np.sqrt((phot_table['aperture_sum'][0]-pedestal*aperture.area)*self.gain + ((aperture.area)/annulus_aperture.area)*bkg_sum_nopedestal*self.gain + aperture.area*self.rdnoise**2 + aperture.area**2/annulus_aperture.area*self.rdnoise**2)
-
-                # Optionally turn into a magnitude
-                hdr = self._read_header(im)
-                try:
-                    scale = hdr['SCALE']
-                except KeyError:
-                #    If the scale is not found in the header, set it to 1
-                    scale = 1.0
-                    print('Scale not found in header, using default value of 1.0')
-                try:
-                    zpmag = hdr['ZMAG']
-                    zpmag_err = hdr['ZMAGERR']
-                    source_mag = -2.5 * np.log10(scale*source_sum / exptime)
-                    source_mag_cor = source_mag + zpmag
-                    source_mag_err = 1.0857 * error / source_sum
-                    source_mag_cor_err = np.sqrt(source_mag_err**2 + zpmag_err**2)
-                    file_results[f'star_{i}_mag'] = source_mag_cor
-                    file_results[f'star_{i}_mag_error'] = source_mag_cor_err
-                except KeyError:
-                    # If the zero point magnitude or zero point error is not found in the header, skip this file
-                    print('Zero point magnitude or error not found in header of ', im)
-                # Store the results with dynamic column names
-                file_results[f'star_{i}_x'] = x
-                file_results[f'star_{i}_y'] = y
-                file_results[f'star_{i}_flux'] = source_sum
-                file_results[f'star_{i}_error'] = error
-                file_results[f'star_{i}_background'] = bkg_sum
-                # Append the results for this file to the list of all results
-
-
-            # Optionally, display the image with the apertures and annuli (set flag to True)
-            # This is useful for checking the positions of the stars are correct
-            if display_apertures:
-                plt.imshow(data, vmin=np.percentile(data, 5), vmax=np.percentile(data, 99), cmap='viridis')
-                for (x, y) in self.star_list_pix:
-                    aperture = CircularAperture((x, y), r=ap_r)
-                    annulus_aperture = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
-                    aperture.plot(color='blue', lw=1.5)
-                    annulus_aperture.plot(color='red', lw=1.5)
-                plt.show()
-
-            # Append the results for this file to the list of all results
-            all_results.append(file_results)
-
-        # Convert the results to a DataFrame for easy analysis
-        results_df = pd.DataFrame(all_results)
-        # Rename the columns to remove the 'star_0_' prefix for the first star
-
-        # and replace it with 'target_' for clarity
-        results_df.rename(
-        columns=lambda c: c.replace("star_0_", "target_")
-        if c.startswith("star_0_") else c,
-        inplace=True
-        )
-
-        # add all the comparison stars together
-        results_df['total_flux'] = results_df['star_1_flux'] + results_df['star_2_flux'] + results_df['star_3_flux'] + results_df['star_4_flux'] + results_df['star_5_flux']
-
-        # calculate the relative flux of the target star
-        results_df['target_rel_flux']=results_df['target_flux']/results_df['total_flux']
-
-        # calculate the relative flux of the comparison stars
-        for i in range(1,6):
-            results_df[f'star_{i}_relflux'] = results_df[f'star_{i}_flux']/results_df['total_flux']
-
-        # calculate the error on the total flux
-        total_flux_err = np.sqrt(results_df['star_1_error']**2 + results_df['star_2_error']**2 + results_df['star_3_error']**2 + results_df['star_4_error']**2 + results_df['star_5_error']**2)
-
-        #calculate the error on the relative flux
-        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2))
-
-        # Normalize the relative flux
-        mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
-        results_df['norm_target_rel_flux'] = results_df['target_rel_flux']/mean_rel_flux
-        results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/mean_rel_flux
-
-        # Save the results to a CSV file
-        if save:
-            results_df.to_csv(self.file_dir + '/' + title + 'Results_Cal_' + filt + '.csv', index=False)
+        return self._photometry(filt, 'mags', save=save, save_ref_star_coords=save_ref_star_coords,
+                                display_apertures=display_apertures, HJD=HJD,
+                                use_hdr_ap=use_hdr_ap, title=title, non_sidereal=non_sidereal)
 
 
 
@@ -1431,38 +1128,18 @@ class LightCurvePlotter:
         except FileNotFoundError:
             print('No i filter data found. Skipping i filter.')
 
-        # If comp_stars is True, plot the comparison stars
+        # If comp_stars is True, plot the comparison stars (however many there are)
         if comp_stars:
-            try:
-                lc_g = pd.read_csv(file_dir + '/' + title + 'Results_g.csv')
-                lc_g = lc_g.sort_values(by=['Julian_Date'])
-                plt.scatter(lc_g['Julian_Date'], lc_g['star_1_relflux']/np.mean(lc_g['star_1_relflux']), alpha=0.2, color='C0')
-                plt.scatter(lc_g['Julian_Date'], lc_g['star_2_relflux']/np.mean(lc_g['star_2_relflux']), alpha=0.2, color='C1')
-                plt.scatter(lc_g['Julian_Date'], lc_g['star_3_relflux']/np.mean(lc_g['star_3_relflux']), alpha=0.2, color='C2')
-                plt.scatter(lc_g['Julian_Date'], lc_g['star_4_relflux']/np.mean(lc_g['star_4_relflux']), alpha=0.2, color='C3')
-                plt.scatter(lc_g['Julian_Date'], lc_g['star_5_relflux']/np.mean(lc_g['star_5_relflux']), alpha=0.2, color='C4')
-            except FileNotFoundError:
-                print('No g filter data found. Skipping g filter.')
-            try:
-                lc_r = pd.read_csv(file_dir + '/' + title + 'Results_r.csv')
-                lc_r = lc_r.sort_values(by=['Julian_Date'])
-                plt.scatter(lc_r['Julian_Date'], lc_r['star_1_relflux']/np.mean(lc_r['star_1_relflux']), alpha=0.2, color='C0')
-                plt.scatter(lc_r['Julian_Date'], lc_r['star_2_relflux']/np.mean(lc_r['star_2_relflux']), alpha=0.2, color='C1')
-                plt.scatter(lc_r['Julian_Date'], lc_r['star_3_relflux']/np.mean(lc_r['star_3_relflux']), alpha=0.2, color='C2')
-                plt.scatter(lc_r['Julian_Date'], lc_r['star_4_relflux']/np.mean(lc_r['star_4_relflux']), alpha=0.2, color='C3')
-                plt.scatter(lc_r['Julian_Date'], lc_r['star_5_relflux']/np.mean(lc_r['star_5_relflux']), alpha=0.2, color='C4')
-            except FileNotFoundError:
-                print('No r filter data found. Skipping r filter.')
-            try:
-                lc_i = pd.read_csv(file_dir + '/' + title + 'Results_i.csv')
-                lc_i = lc_i.sort_values(by=['Julian_Date'])
-                plt.scatter(lc_i['Julian_Date'], lc_i['star_1_relflux']/np.mean(lc_i['star_1_relflux']), alpha=0.2, color='C0')
-                plt.scatter(lc_i['Julian_Date'], lc_i['star_2_relflux']/np.mean(lc_i['star_2_relflux']), alpha=0.2, color='C1')
-                plt.scatter(lc_i['Julian_Date'], lc_i['star_3_relflux']/np.mean(lc_i['star_3_relflux']), alpha=0.2, color='C2')
-                plt.scatter(lc_i['Julian_Date'], lc_i['star_4_relflux']/np.mean(lc_i['star_4_relflux']), alpha=0.2, color='C3')
-                plt.scatter(lc_i['Julian_Date'], lc_i['star_5_relflux']/np.mean(lc_i['star_5_relflux']), alpha=0.2, color='C4')
-            except FileNotFoundError:
-                print('No i filter data found. Skipping i filter.')
+            for band in ('g', 'r', 'i'):
+                try:
+                    lc = pd.read_csv(file_dir + '/' + title + f'Results_{band}.csv')
+                    lc = lc.sort_values(by=['Julian_Date'])
+                    for i in PhotometryPipeline._comp_numbers(lc):
+                        plt.scatter(lc['Julian_Date'], lc[f'star_{i}_relflux']/np.mean(lc[f'star_{i}_relflux']),
+                                    alpha=0.2, color=f'C{(i - 1) % 10}')
+                except FileNotFoundError:
+                    print(f'No {band} filter data found. Skipping {band} filter.')
+
         plt.ylabel('Normalized Relative Flux')
         plt.legend()
         # convert ut to JD

@@ -39,9 +39,11 @@ DEFAULT_STARS = ['EQ Cet', 'FL Cet', 'EU UMa', 'AR UMa', '1RXS_J0528+28', 'ST LM
                  'V379 Vir', 'AP CrB', 'GG Leo', 'AN UMa', 'V519 Ser', 'QQ Vul']
 RDNOISE = 1.7
 GAIN = 1.76          # None = 4*EGAIN from each image header
-AP_R = 15            # minimum aperture and annulus radii (px); each image uses max(these, FWHM-based)
-AN_I = 25
-AN_O = 30
+AP_FWHM = 1.25       # aperture radius = AP_FWHM x FWHM of each source ...
+AP_MIN = 4           # ... but at least AP_MIN px
+AP_R = 8             # fixed aperture (px), used if the FWHM can't be measured
+AN_I = 15            # sky annulus at least AN_I-AN_O px (inner edge also at least 3 x FWHM)
+AN_O = 25
 ZMAG_KEY = 'ZMAG'
 ZMAGERR_KEY = 'ZMAGERR'
 GENERIC_ZP = {'g': 22.5, 'r': 22.3, 'i': 21.9}   # used only when a header has no ZMAG
@@ -119,6 +121,7 @@ def main():
     print('\nDoing the photometry...')
     from photplotlib import PhotometryPipeline   # imported here so the questions come up quickly
     pipe = PhotometryPipeline(aperture_radius=AP_R, annulus_inner=AN_I, annulus_outer=AN_O,
+                              aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
                               gain=GAIN, rdnoise=RDNOISE, zmag_key=ZMAG_KEY, zmagerr_key=ZMAGERR_KEY,
                               generic_zp=GENERIC_ZP, generic_zp_err=GENERIC_ZP_ERR)
     out_csv = os.path.abspath(os.path.join(os.path.expanduser(args.out), f'quickphot_{date}.csv'))
