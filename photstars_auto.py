@@ -12,9 +12,11 @@ From a notebook:
     from photstars_auto import run_photstars
     run_photstars('/path/to/folder', 'SDSS J085336.03+072033.5')
     run_photstars('/path/to/folder', 'PT Per', filters=['g', 'r'], period=0.1, phase_zero=2461000.5)
+    run_photstars('/path/to/folder', 'J0853', simbad='SDSS J085336.03+072033.5')   # files use a short name
 
 From a terminal (see the `photstars` command next to this file):
     photstars /path/to/folder "SDSS J085336.03+072033.5"
+    photstars /path/to/folder "J0853" --simbad "SDSS J085336.03+072033.5"   (files use a short name)
     photstars . "PT Per" --filters g,r --date 2026-12-12
 
 Changing the comparison stars: the check plot numbers the top candidates (in
@@ -99,19 +101,21 @@ def _start_time(hdr):
 
 
 def _name_key(star):
-    return re.sub(r'\s+', '_', star.strip()).lower()
+    """The name with case and separators (spaces, _, -, +, .) ignored: 'PB 7412',
+    'PB_7412', 'pb7412' and 'PB-7412' all give 'pb7412'."""
+    return re.sub(r'[\s_\-+.]+', '', str(star).strip()).lower()
 
 
 def find_star_images(folder, star):
-    """FITS files in folder (and subfolders) whose name contains the star's name
-    (spaces as underscores, any case). If none do, files whose OBJECT or
-    BLKNAME header is the star."""
+    """FITS files in folder (and subfolders) whose name contains the star's name,
+    ignoring case and separators (spaces, _, -, +, .). If none do, files whose
+    OBJECT or BLKNAME header is the star."""
     files = []
     for root, dirs, names in os.walk(folder):
         dirs[:] = [d for d in dirs if not d.startswith('.') and not d.startswith('photstars_')]
         files += [os.path.join(root, n) for n in names if n.lower().endswith(IMAGE_ENDINGS)]
     key = _name_key(star)
-    found = [f for f in files if key in os.path.basename(f).lower()]
+    found = [f for f in files if key and key in _name_key(os.path.basename(f))]
     if not found:
         for f in files:
             try:
@@ -282,13 +286,17 @@ def _trans_fraction(trans):
 # ------------------------------------------------------------------ main entry
 
 def run_photstars(folder, star, filters=None, date=None, out=None, period=None, phase_zero=None,
+                  simbad=None,
                   use=None, exclude=None, check_only=False, trans=None, n_comp=N_STARS,
                   show_plots=True, rdnoise=RDNOISE, gain=GAIN, aperture_radius=AP_R,
                   annulus_inner=AN_I, annulus_outer=AN_O, aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
                   combine=COMBINE):
     """
     folder:     folder with the images (subfolders are searched too)
-    star:       star name as SIMBAD knows it; its images are found by file name
+    star:       star name; its images are found by file name (ignoring case and spaces,
+                _ - + .), and it names the results folder
+    simbad:     the star's name in SIMBAD, if different from the one in the file names
+                (e.g. star='J0140', simbad='LAMOST J014048.15+233836.2'); default: star
                 (spaces as underscores, any case), else by OBJECT/BLKNAME header
     filters:    e.g. ['g', 'r'] (default: every filter found)
     date:       night to do, YYYY-MM-DD (UT date of its first frame); default: every night found
@@ -321,10 +329,22 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         trans = TRANS_FLOOR if combine != 'sum' else None
     if trans is not None and trans <= 0:
         trans = None                      # --trans 0: keep every frame
-    print(f'PhotStars (auto): {star} in {folder}')
+    lookup = simbad or star          # the name SIMBAD is asked about
+    print(f'PhotStars (auto): {star} in {folder}' + (f' (SIMBAD: {lookup})' if simbad else ''))
     paths = find_star_images(folder, star)
     if not paths:
-        raise FileNotFoundError(f"No images of '{star}' found in {folder}")
+        examples = []
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and not d.startswith('photstars_')]
+            examples += [n for n in names if n.lower().endswith(IMAGE_ENDINGS)]
+            if len(examples) >= 5:
+                break
+        hint = ('\n  Image names here look like:\n    ' + '\n    '.join(sorted(examples)[:5])
+                if examples else '\n  (no FITS images found in that folder at all)')
+        raise FileNotFoundError(
+            f"No images of '{star}' found in {folder} (file names searched ignoring case and "
+            f"spaces/_/-/+/.).{hint}\n  If the files use a shorter name, give that as the star "
+            f"and the full name with --simbad, e.g. photstars \"J0140\" --simbad \"LAMOST J014048.15+233836.2\"")
     frames = describe_images(paths)
     if filters:
         filters = [filters] if isinstance(filters, str) else list(filters)
@@ -343,7 +363,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         print(f'  night {n}: {len(fs)} images ({counts})')
 
     # Target position (also used to check the reference image has the star on it)
-    src, target_ra, target_dec = cc.find_target(star, obstime=nights[0])   # proper motion to the night observed
+    src, target_ra, target_dec = cc.find_target(lookup, obstime=nights[0])   # proper motion to the night observed
     phased = bool(period) and phase_zero is not None
     plots = _Plots(show_plots)
     done = []
@@ -357,7 +377,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         print(f'\n=== {title}: filters {", ".join(bands)} -> {outdir}')
 
         images = {b: [f['path'] for f in fs if f['filter'] == b] for b in bands}
-        pipe = _AutoPipeline(images, file_dir=outdir, star_list_pix=[], target_name=star,
+        pipe = _AutoPipeline(images, file_dir=outdir, star_list_pix=[], target_name=lookup,
                              rdnoise=rdnoise, aperture_radius=aperture_radius,
                              annulus_inner=annulus_inner, annulus_outer=annulus_outer, gain=gain,
                              aperture_fwhm=aperture_fwhm, aperture_min=aperture_min,
@@ -394,7 +414,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             for k, c in enumerate(candidates):
                 fh.write(f"{k},{c['x']:.4f},{c['y']:.4f},{c['gmag']:.3f},{c['snr']:.2f},{int(k in used)}\n")
         comp_stars = [candidates[k] for k in used]
-        config_path = cc.write_config(comp_stars, star, period or 0, phased,
+        config_path = cc.write_config(comp_stars, lookup, period or 0, phased,
                                       phase_zero if phase_zero is not None else 0, ref, outdir + os.sep)
         config_data = cfg.load_config(config_path, night)
         pipe.star_list_pix = config_data['STAR_COORDS']
@@ -403,7 +423,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         # Check plot of the reference image (saved, so you can confirm the stars)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                t_ra, t_dec, _, _, vsx_table = chk.get_target_coordinates(star, ref)
+                t_ra, t_dec, _, _, vsx_table = chk.get_target_coordinates(lookup, ref)
         except Exception:      # e.g. no known variables in the field
             t_ra, t_dec, vsx_table = target_ra, target_dec, []
         with plots.capture(os.path.join(outdir, f'{title}_reference_check.png')):
@@ -552,7 +572,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description='PhotStars with everything worked out from the images: give a folder and a star.')
     p.add_argument('folder', nargs='?', default='.', help='folder with the images (default: this folder)')
-    p.add_argument('star', nargs='?', help='star name, e.g. "PT Per" (asked for if not given)')
+    p.add_argument('star', nargs='?', help='star name, e.g. "PT Per" (asked for if not given); '
+                                           'used to find the images by file name')
+    p.add_argument('--simbad', help="the star's name in SIMBAD, if the file names use a shorter one")
     p.add_argument('--filters', help='comma-separated, e.g. g,r (default: all found)')
     p.add_argument('--date', help='only this night, YYYY-MM-DD (UT date of its first frame)')
     p.add_argument('--out', help='output folder (default: <folder>/photstars_<star>_<date>/)')
@@ -576,7 +598,8 @@ def main(argv=None):
         done = run_photstars(a.folder, star, filters=filters, date=a.date, out=a.out,
                              period=a.period, phase_zero=a.phase_zero, use=nums(a.use),
                              exclude=nums(a.exclude), check_only=a.check, trans=a.trans, n_comp=a.ncomp,
-                             show_plots=False, combine='sum' if a.plainsum else COMBINE)
+                             show_plots=False, combine='sum' if a.plainsum else COMBINE,
+                             simbad=a.simbad)
     except (ValueError, FileNotFoundError) as e:
         print(f'photstars: {e}')
         return 1
