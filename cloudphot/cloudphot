@@ -1,0 +1,6 @@
+#!/bin/bash
+# cloudphot: cloud diagnostic plot from PhotStars Results CSV(s).
+#   cloudphot PB_7412_2026-11-29Results_g.csv [more.csv ...] [--threshold 0.9] [--out DIR] [--show]
+# Runs cloudphot.py (next to this file) with your python3; set CLOUDPHOT_PYTHON to use another.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec "${CLOUDPHOT_PYTHON:-python3}" "$HERE/cloudphot.py" "$@"

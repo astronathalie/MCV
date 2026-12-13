@@ -1,0 +1,7 @@
+#!/bin/bash
+# photstars: PhotStars with everything worked out from the images.
+#   photstars /path/to/folder "Star Name" [--filters g,r] [--date YYYY-MM-DD] [--out DIR]
+# Runs photstars_auto.py (next to this file) with your python3. To use a particular
+# Python instead (e.g. a conda environment's), set PHOTSTARS_PYTHON=/path/to/python.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec "${PHOTSTARS_PYTHON:-python3}" "$HERE/photstars_auto.py" "$@"
