@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhotStars — Cheat Sheet</title>
+<style>
+  :root { --teal: #0e4a4a; --pink: #a8235a; --pink-soft: #f8eaf0; }
+  body {
+    margin: 0;
+    background: #fff;
+    color: #222;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 0 20px 60px; }
+  header { text-align: center; padding: 44px 0 8px; }
+  header h1 { font-size: 34px; font-weight: bold; margin: 0 0 4px; color: var(--teal); letter-spacing: 0.5px; }
+  header .rule { width: 56px; height: 3px; background: var(--pink); margin: 12px auto 12px; border-radius: 2px; }
+  header p { margin: 0; color: #555; }
+  nav {
+    text-align: center;
+    border-top: 1px solid #ddd;
+    border-bottom: 1px solid #ddd;
+    margin: 24px 0 8px;
+    padding: 10px 0;
+    font-size: 14px;
+    display: flex; flex-wrap: wrap; justify-content: center; row-gap: 4px;
+  }
+  nav a { color: var(--teal); text-decoration: none; margin: 0 10px; white-space: nowrap; }
+  nav a:hover { color: var(--pink); text-decoration: underline; }
+  #content h2 {
+    color: var(--teal);
+    font-size: 20px;
+    margin: 40px 0 10px;
+    padding-bottom: 4px;
+    border-bottom: 2px solid var(--teal);
+  }
+  #content h2 code { font-size: 0.85em; background: none; padding: 0; color: var(--pink); }
+  #content a { color: var(--teal); }
+  #content a:hover { color: var(--pink); }
+  table { border-collapse: collapse; width: 100%; font-size: 14.5px; margin: 12px 0; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #e3e3e3; }
+  th { font-size: 13px; font-weight: bold; color: var(--teal); border-bottom: 1px solid var(--teal); }
+  td:first-child { white-space: nowrap; }
+  td.wrap-ok { white-space: normal; }
+  ol li, ul li { margin-bottom: 6px; }
+  .callout { background: var(--pink-soft); border-left: 3px solid var(--pink); padding: 10px 14px; margin: 16px 0; border-radius: 0 4px 4px 0; }
+  .callout p { margin: 6px 0; }
+  #content code { font-family: Menlo, Consolas, monospace; font-size: 0.9em; background: #f1f4f4; padding: 1px 4px; border-radius: 3px; }
+  #content pre { position: relative; background: #f1f4f4; border: 1px solid #dde4e4; border-radius: 4px; padding: 12px 70px 12px 14px; overflow-x: auto; line-height: 1.45; }
+  #content pre code { background: none; padding: 0; font-size: 13.5px; white-space: pre; }
+  .copybtn { position: absolute; top: 6px; right: 6px; font: 12px Arial, sans-serif; background: #fff; color: var(--teal); border: 1px solid #c3cfcf; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
+  .copybtn:hover { border-color: var(--pink); color: var(--pink); }
+  footer {
+    margin-top: 50px;
+    padding-top: 12px;
+    border-top: 1px solid #ddd;
+    font-size: 13px;
+    color: #777;
+    text-align: center;
+  }
+  @media (max-width: 700px) {
+    td:first-child { white-space: normal; }
+    header h1 { font-size: 28px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>PhotStars</h1>
+  <div class="rule"></div>
+  <p>Differential photometry for MACRO's 0.5 m RLMT &middot; cheat sheet</p>
+</header>
+
+<nav id="nav"></nav>
+
+<main id="content">
+
+<h2>What PhotStars does</h2>
+<p>PhotStars is a differential photometry pipeline for MACRO's 0.5 m RLMT; it works with any calibrated, plate-solved images. In each frame it measures the target and several comparison stars. It gives two light curves. Relative flux is the target divided by the comparison stars, which removes thin cloud and airmass changes. Calibrated magnitudes are measured frame by frame: each image's zero point is fit against SDSS or Pan-STARRS stars in that image, and an aperture correction, measured on the comparison stars, adds back the light outside the measuring aperture.</p>
+<p>Comparison stars come from Gaia. Apertures scale with each frame's seeing. Misbehaving comparison stars, and frames below 50% transparency, are dropped.</p>
+
+<h2>Image requirements</h2>
+<ul>
+  <li>Calibrated (bias, dark, flat)</li>
+  <li>Plate-solved (WCS in the header)</li>
+  <li>Target name in the file name, e.g. <code>..._PB_7412_g_60s_2026-11-29T03-12-44_calibrated.fts.fz</code></li>
+  <li>Header keywords <code>FILTER</code>, <code>EXPTIME</code>, and <code>UT</code> or <code>DATE-OBS</code></li>
+  <li>A zero point (<code>ZMAG</code>). MACRO images come with a rough one; for light curves, run <code>calczp --rewrite</code> first.</li>
+</ul>
+
+<h2>Workflow</h2>
+<ol>
+  <li><code>calczp /path/to/images --rewrite</code>: accurate zero points</li>
+  <li><code>photstars /path/to/images "Star Name" --check</code>: inspect the comparison stars in the check plot</li>
+  <li><code>photstars /path/to/images "Star Name"</code>: add <code>--exclude</code> for any bad comparison star</li>
+  <li>Check the light curves and the cloud plot</li>
+  <li><code>photstars2xlsx /path/to/all/nights results.xlsx</code>: combine every night's results under that folder into one workbook</li>
+</ol>
+
+<h2>Setup (Mac or Linux)</h2>
+<ol>
+  <li>Clone the repository; MACRO's <code>main</code> branch is the current version.
+<pre><code>cd ~
+git clone https://github.com/macro-consortium/MCV.git</code></pre></li>
+  <li>Install the packages (Python 3.10+).
+<pre><code>pip install astropy astroquery photutils numpy scipy pandas matplotlib requests pyvo openpyxl</code></pre></li>
+  <li>Add the aliases to <code>~/.zshrc</code> (<code>~/.bashrc</code> on Linux). Change <code>$HOME/MCV</code> if you cloned elsewhere.
+<pre><code>alias photstars="$HOME/MCV/photstars"
+alias quickphot="$HOME/MCV/quickphot/quickphot_term/quickphot"
+alias cloudphot="$HOME/MCV/cloudphot/cloudphot"
+alias photstars2xlsx="python3 $HOME/MCV/photstars_to_xlsx.py"
+alias calczp="python3 $HOME/MCV/CalcZPMag_Nitro.py"
+alias calczp-mirror="python3 $HOME/MCV/CalcZPMag_Nitro_Mirror.py"</code></pre></li>
+  <li>Run <code>source ~/.zshrc</code>, then test with <code>photstars --help</code>.</li>
+</ol>
+
+<div class="callout">
+<p><strong>If the packages are in a conda environment:</strong> activate it (<code>conda activate photometry</code>) before running the commands. Otherwise they start your system Python, which doesn't have the packages, and fail with <code>No module named ...</code>. To skip activating, point photstars, quickphot and cloudphot at the environment's Python. Get its path with <code>conda activate photometry</code> then <code>which python</code>, and add these lines to <code>~/.zshrc</code>:</p>
+<pre><code>export PHOTSTARS_PYTHON="$HOME/miniconda3/envs/photometry/bin/python"   # your path here
+export QUICKPHOT_PYTHON="$PHOTSTARS_PYTHON"
+export CLOUDPHOT_PYTHON="$PHOTSTARS_PYTHON"</code></pre>
+<p><code>calczp</code> and <code>photstars2xlsx</code> ignore these settings and always use the active <code>python3</code>.</p>
+</div>
+
+<table>
+  <thead><tr><th>Problem</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td><code>permission denied</code></td><td><code>chmod +x ~/MCV/photstars ~/MCV/quickphot/quickphot_term/quickphot ~/MCV/cloudphot/cloudphot</code></td></tr>
+    <tr><td><code>command not found</code></td><td>Open a new terminal, or check the paths in <code>~/.zshrc</code></td></tr>
+    <tr><td>Windows</td><td>Run the Python files directly: <code>python MCV\photstars_auto.py &lt;folder&gt; "Star Name"</code></td></tr>
+    <tr><td>Updating</td><td><code>cd ~/MCV &amp;&amp; git pull</code></td></tr>
+  </tbody>
+</table>
+
+<h2><code>calczp</code>: zero points</h2>
+<p>Writes <code>ZMAG</code> and <code>ZMAGERR</code> to each image header, from SDSS (default) or Pan-STARRS (<code>--PS1</code>, dec &gt; −30°). Takes a folder or a single image.</p>
+<pre><code>calczp /path/to/images --rewrite
+calczp /path/to/images --rewrite --PS1</code></pre>
+<table>
+  <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>--rewrite</code></td><td>Write a zero point for every image, replacing existing ones</td></tr>
+    <tr><td><code>--write</code></td><td>Only images without one; skips MACRO's rough zero points</td></tr>
+    <tr><td><code>--PS1</code></td><td>Pan-STARRS instead of SDSS</td></tr>
+    <tr><td><code>--plot</code></td><td>Instrumental vs catalog magnitude, per image</td></tr>
+    <tr><td><code>--plotZP</code></td><td>Catalog magnitude vs zero point</td></tr>
+    <tr><td><code>--show</code></td><td>Show the detected stars</td></tr>
+  </tbody>
+</table>
+<p>With neither <code>--write</code> nor <code>--rewrite</code>, it only reports.</p>
+<p><code>calczp-mirror</code> takes the same flags. It uses Pan-STARRS from MAST, then the Harvard and South African mirrors, and never SDSS or CDS. It's faster, and it works when those are down.</p>
+
+<h2><code>photstars</code>: differential photometry</h2>
+<pre><code>photstars /path/to/images "PB 7412"</code></pre>
+<p>Finds the star's images by file name, ignoring case and <code>_</code> <code>-</code> <code>+</code> <code>.</code>. Works out the nights and filters, picks comparison stars, and runs the photometry. With no star given, it asks for one.</p>
+<table>
+  <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>--date 2026-11-29</code></td><td>One night only (UT date of its first frame)</td></tr>
+    <tr><td><code>--filters g,r</code></td><td>Only these filters</td></tr>
+    <tr><td><code>--check</code></td><td>Stop after the check plot</td></tr>
+    <tr><td><code>--use 0,1,3,5,7</code></td><td>Use these comparison stars (numbers from the check plot)</td></tr>
+    <tr><td><code>--exclude 2,4</code></td><td>Drop these; the next best fill in</td></tr>
+    <tr><td><code>--ncomp 7</code></td><td>Number of comparison stars (default 5)</td></tr>
+    <tr><td><code>--trans 90</code></td><td>Keep frames at ≥90% transparency. Default: drop &lt;50%, label 50–80% and 80–90%. <code>0</code> keeps all</td></tr>
+    <tr><td><code>--plainsum</code></td><td>Old method: plain sum, old error bars, all frames kept</td></tr>
+    <tr><td><code>--simbad "Full Name"</code></td><td>SIMBAD name, when file names use a shorter one</td></tr>
+    <tr><td><code>--period P --phase-zero JD</code></td><td>Phase-fold (period in days)</td></tr>
+    <tr><td><code>--out DIR</code></td><td>Output folder</td></tr>
+  </tbody>
+</table>
+<p><code>--use</code> and <code>--exclude</code> need <code>--date</code> if the folder holds several nights.</p>
+<p>Output goes to <code>photstars_&lt;star&gt;_&lt;date&gt;/</code> in the image folder:</p>
+<ul>
+  <li><code>&lt;title&gt;Results_&lt;filter&gt;.csv</code>: relative flux per frame, with <code>transparency</code>, <code>cloud</code>, <code>comps_used</code> and <code>excess_scatter</code> columns</li>
+  <li><code>&lt;title&gt;Results_Cal_&lt;filter&gt;.csv</code>: calibrated magnitudes</li>
+  <li><code>&lt;title&gt;FrameInfo.csv</code>: apertures, FWHM and aperture correction per frame. The images themselves are never modified.</li>
+  <li>Light-curve plots, the check plot, and <code>&lt;title&gt;_cloud_&lt;filter&gt;.png</code></li>
+</ul>
+
+<h2><code>quickphot</code>: one magnitude per image</h2>
+<p>No comparison stars. Uses each image's <code>ZMAG</code>, or a generic g 22.5, r 22.3, i 21.9 (±0.3 mag) if there is none. Run it in the image folder:</p>
+<pre><code>quickphot                                   # prompts for the date and stars
+quickphot 2026-10-03 "EQ Cet, AR UMa"
+quickphot 2026-10-03 "EQ Cet, AR UMa" --out ~/results
+quickphot 2026-10-03 "EQ Cet, Gaia23erf=&lt;SIMBAD name&gt;"</code></pre>
+<p>Pressing Enter at the star prompt uses the default MCV list. Results go to <code>quickphot_&lt;date&gt;.csv</code>. File names must contain the star name, spaces as underscores. For a target SIMBAD knows by another name, write <code>display name=SIMBAD name</code>: files are found and results labelled by the first, and SIMBAD is asked about the second. Settings are at the top of <code>quickphot/quickphot_term/quickphot_term.py</code>.</p>
+
+<h2><code>cloudphot</code>: cloud diagnostic</h2>
+<p>Plots transparency, sky, comparison-star scatter and the target's light curve from a Results CSV. photstars already makes this plot; use cloudphot for older results or a different threshold.</p>
+<pre><code>cloudphot PB_7412_2026-11-29Results_g.csv
+cloudphot *Results_g.csv --threshold 0.8 --out ~/plots --show</code></pre>
+<table>
+  <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>--threshold 0.8</code></td><td>Shade frames below this transparency (default 0.9)</td></tr>
+    <tr><td><code>--out DIR</code></td><td>Output folder (default: next to the CSV)</td></tr>
+    <tr><td><code>--show</code></td><td>Open the plot</td></tr>
+  </tbody>
+</table>
+
+<h2><code>photstars2xlsx</code>: results workbook</h2>
+<pre><code>photstars2xlsx ~/data ~/Desktop/MCV_photometry.xlsx</code></pre>
+<p>Collects every <code>*Results_Cal_&lt;filter&gt;.csv</code> under the folder into one workbook; rerun to rebuild it after new nights. It has three sheets:</p>
+<ul>
+  <li><strong>README:</strong> what the columns mean</li>
+  <li><strong>Observations:</strong> one row per target, night and filter, with blank columns for telescope, observer, plot link and notes</li>
+  <li><strong>Light curves:</strong> one row per exposure</li>
+</ul>
+
+<h2>Catalog servers</h2>
+<p>SIMBAD and VizieR queries try CDS, then Harvard, then South Africa. After a failure, the rest of the session uses the server that worked. To start at a particular server:</p>
+<pre><code>PHOTSTARS_MIRROR=harvard photstars ~/data "PB 7412"   # harvard, za or cds</code></pre>
+<p>In a notebook: <code>mirror_fallback.use_mirror('harvard')</code>.</p>
+
+<h2>Notebooks</h2>
+<table>
+  <thead><tr><th>Notebook</th><th>Use</th></tr></thead>
+  <tbody>
+    <tr><td><code>photstars_auto.ipynb</code></td><td>Same as the photstars command: <code>run_photstars(folder, 'PB 7412', filters=['g','r'], trans=90)</code></td></tr>
+    <tr><td><code>photstars26.ipynb</code></td><td>The original step-by-step pipeline, set up by hand</td></tr>
+    <tr><td><code>quickphot/quickphot.ipynb</code></td><td>quickphot in notebook form</td></tr>
+  </tbody>
+</table>
+<p>Restart the kernel after <code>git pull</code>.</p>
+
+</main>
+
+<footer>MACRO Consortium &middot; PhotStars &middot; <a href="https://github.com/macro-consortium/MCV" style="color:#777">github.com/macro-consortium/MCV</a></footer>
+</div>
+
+<script>
+(function () {
+  var content = document.getElementById('content'), nav = document.getElementById('nav'), used = {};
+  var short = { 'What PhotStars does': 'Overview', 'Image requirements': 'Requirements', 'Setup (Mac or Linux)': 'Setup',
+                'Catalog servers': 'Servers' };
+  Array.prototype.forEach.call(content.querySelectorAll('h2'), function (h) {
+    var label = h.textContent.trim();
+    var id = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'section';
+    var base = id, n = 2; while (used[id]) id = base + '-' + (n++); used[id] = 1; h.id = id;
+    var a = document.createElement('a'); a.href = '#' + id;
+    a.textContent = short[label] || label.replace(/:.*$/, '');
+    nav.appendChild(a);
+  });
+  Array.prototype.forEach.call(content.querySelectorAll('pre'), function (pre) {
+    var b = document.createElement('button'); b.className = 'copybtn'; b.type = 'button'; b.textContent = 'Copy';
+    b.onclick = function () {
+      var text = (pre.querySelector('code') || pre).textContent;
+      try {
+        navigator.clipboard.writeText(text).then(function () {
+          b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+        }, function () { b.textContent = 'Select & copy'; });
+      } catch (e) { b.textContent = 'Select & copy'; }
+    };
+    pre.appendChild(b);
+  });
+})();
+</script>
+</body>
+</html>
