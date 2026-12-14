@@ -16,6 +16,11 @@ You can also give the answers on the command line:
     quickphot 2026-10-03
     quickphot 2026-10-03 "EQ Cet, AR UMa"
     quickphot 2026-10-03 "EQ Cet, AR UMa" --out /some/folder/
+    quickphot 2026-10-03 "EQ Cet, Gaia23erf=AT 2023xyz"
+
+A star written as  display name=SIMBAD name  is found in the file names and
+labelled in the results by the display name, and looked up in SIMBAD by the
+other (for targets whose usual name SIMBAD doesn't know).
 
 Uses the photometry in ../photplotlib.py (quickphot): no comparison stars, no
 aperture correction, nothing written to the images; the zero point comes from
@@ -65,12 +70,21 @@ def ask_date(given=None):
 
 
 def ask_stars(given=None):
+    """Star names; one written 'display name=SIMBAD name' comes back as that pair.
+    Returns [(display name, SIMBAD name), ...]."""
     text = given if given is not None else input(
         'Stars, comma-separated (press Enter for the MCV list): ').strip()
     if not text:
         print('  Using the MCV list: ' + ', '.join(DEFAULT_STARS))
-        return list(DEFAULT_STARS)
-    return [s.strip() for s in text.split(',') if s.strip()]
+        return [(s, s) for s in DEFAULT_STARS]
+    stars = []
+    for s in text.split(','):
+        if not s.strip():
+            continue
+        shown, _, lookup = s.partition('=')
+        shown, lookup = shown.strip(), lookup.strip()
+        stars.append((shown, lookup or shown) if shown else (lookup, lookup))
+    return stars
 
 
 def find_images(folder, date):
@@ -94,7 +108,9 @@ def main():
     parser = argparse.ArgumentParser(
         description='Quick absolute photometry of a night\'s stars, from the images in this folder.')
     parser.add_argument('date', nargs='?', help='date of the observations, YYYY-MM-DD (as in the file names)')
-    parser.add_argument('stars', nargs='?', help='comma-separated star names, e.g. "EQ Cet, AR UMa"')
+    parser.add_argument('stars', nargs='?', help='comma-separated star names, e.g. "EQ Cet, AR UMa"; '
+                                                 'write "Gaia23erf=AT 2023xyz" to show and find files by '
+                                                 'the first name but look up the second in SIMBAD')
     parser.add_argument('--out', default='.', help='folder for the results CSV (default: this folder)')
     args = parser.parse_args()
 
@@ -104,12 +120,15 @@ def main():
     stars = ask_stars(args.stars)
 
     images = find_images(folder, date)
-    sources, missing = [], []
-    for star in stars:
-        ims = images_of(star, images)
+    sources, missing, simbad_names = [], [], {}
+    for star, lookup in stars:
+        # files under the display name; failing that, under the SIMBAD name
+        ims = images_of(star, images) or (images_of(lookup, images) if lookup != star else [])
         if ims:
-            print(f'  {star}: {len(ims)} image(s)')
+            print(f'  {star}: {len(ims)} image(s)' + (f' (SIMBAD: {lookup})' if lookup != star else ''))
             sources += [(star, im) for im in ims]
+            if lookup != star:
+                simbad_names[star] = lookup
         else:
             missing.append(star)
     if missing:
@@ -124,6 +143,7 @@ def main():
                               aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
                               gain=GAIN, rdnoise=RDNOISE, zmag_key=ZMAG_KEY, zmagerr_key=ZMAGERR_KEY,
                               generic_zp=GENERIC_ZP, generic_zp_err=GENERIC_ZP_ERR)
+    pipe.simbad_names = simbad_names
     out_csv = os.path.abspath(os.path.join(os.path.expanduser(args.out), f'quickphot_{date}.csv'))
     results = pipe.run(sources, save=out_csv)
 

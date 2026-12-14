@@ -87,6 +87,9 @@ class PhotometryPipeline:
         self.generic_zp = generic_zp or {}
         self.generic_zp_err = generic_zp_err
         self._simbad_cache = {}
+        # {name used for the source: name to ask SIMBAD}, for sources whose display name
+        # isn't one SIMBAD knows (e.g. {'Gaia23erf': 'AT 2023xyz'}); others are looked up as named
+        self.simbad_names = {}
         '''Each source uses aperture = max(aperture_min, aperture_fwhm x FWHM),
         annulus max(annulus_inner, 3*FWHM) to max(annulus_outer, inner + 5), as in
         PhotStars; aperture_radius is used if the FWHM can't be measured.
@@ -225,9 +228,10 @@ class PhotometryPipeline:
                 Simbad.add_votable_fields('pmra', 'pmdec')
             except Exception:
                 pass
-            result = Simbad.query_object(name)
+            lookup = self.simbad_names.get(name, name)
+            result = Simbad.query_object(lookup)
             if result is None or len(result) == 0:
-                raise ValueError(f"SIMBAD could not resolve '{name}'; give RA and Dec instead")
+                raise ValueError(f"SIMBAD could not resolve '{lookup}'; give RA and Dec instead")
             self._simbad_cache[name] = result
         result = self._simbad_cache[name]
         ra0, dec0 = float(result['ra'][0]), float(result['dec'][0])
