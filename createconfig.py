@@ -44,7 +44,41 @@ def find_target(TARGET, obstime=None):
     print(f"Target: {TARGET} ({target_ra:.5f}, {target_dec:.5f})")
     return src, target_ra, target_dec
 
-def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, EDGE_BUFFER, MIN_SEP_TARGET, AP_R, SAT_LIMIT):
+# Comparison stars: the brightest well-exposed stars, preferring the target's colour.
+PEAK_FRACTION = 1.0               # a star's peak (on the reference image) must stay below this x SAT_LIMIT.
+                                  # SAT_LIMIT (35000) is already about half the camera's full scale, which
+                                  # leaves room for frames at lower airmass or in better seeing
+CHECK_RADIUS = 25                 # px around a star whose peak is checked: the photometry's aperture,
+                                  # centroid wander and sky ring all fit inside, so a bright neighbour counts
+COLOUR_WINDOWS = (0.3, 0.5, 1.0)  # |BP-RP - target's BP-RP| windows tried in turn (mag)
+COLOUR_MIN_SNR = 1.0              # a star counts toward a colour window only if its S/N is at least
+                                  # this x the target's, so colour never pulls in faint stars
+
+
+def _bp_rp(gaia):
+    """Gaia BP-RP colour per source (NaN where missing), from whichever columns VizieR gave."""
+    cols = gaia.colnames
+    if 'BP-RP' in cols:
+        c = gaia['BP-RP']
+    elif 'BPmag' in cols and 'RPmag' in cols:
+        c = gaia['BPmag'] - gaia['RPmag']
+    else:
+        return np.full(len(gaia), np.nan)
+    return np.array(np.ma.filled(np.ma.asarray(c, dtype=float), np.nan), dtype=float)
+
+
+def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, EDGE_BUFFER, MIN_SEP_TARGET, AP_R, SAT_LIMIT,
+                          n_use=5, peak_fraction=PEAK_FRACTION, colour_windows=COLOUR_WINDOWS,
+                          colour_min_snr=COLOUR_MIN_SNR):
+    """Comparison-star candidates, best first (N_STARS of them; the first n_use get used).
+
+    Any Gaia star in the field qualifies (no magnitude window) if it is away from the
+    edges and the target, not a known VSX variable, and its peak on the reference image
+    stays below peak_fraction x SAT_LIMIT. Among those, stars close to the target's
+    BP-RP colour come first: the tightest window in colour_windows that holds at least
+    n_use stars with S/N >= colour_min_snr x the target's; within it, and after it, stars
+    are ranked by S/N. Without a Gaia colour for the target, or too few such stars in
+    every window, it's S/N alone."""
     hdulist = fits.open(REF_IMAGE_NAME)
     try:
         plotdata = hdulist[1].data
@@ -85,11 +119,14 @@ def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, E
     gaia_x, gaia_y = plotwcs.wcs_world2pix(gaia_sc.ra.deg, gaia_sc.dec.deg, 0)
     target_x, target_y = plotwcs.wcs_world2pix(target_ra, target_dec, 0)
 
-    target_match_idx = np.argmin(gaia_sc.separation(field_center))
+    colour = _bp_rp(gaia)
+    seps = gaia_sc.separation(field_center)
+    target_match_idx = int(np.argmin(seps))
     target_gmag = float(gaia['Gmag'][target_match_idx])
-    print(f"Target G = {target_gmag:.2f}")
-
-    MAG_RANGE = (target_gmag - 2.0, target_gmag + 2.0)
+    target_colour = colour[target_match_idx] if seps[target_match_idx] < 3 * u.arcsec else np.nan
+    print(f"Target G = {target_gmag:.2f}" + (f", BP-RP = {target_colour:.2f}" if np.isfinite(target_colour)
+                                             else " (no Gaia colour for the target)"))
+    peak_max = peak_fraction * SAT_LIMIT
 
     # ---- FILTER AND RANK ----
     sigclip = SigmaClip(sigma=3., maxiters=10)
@@ -108,9 +145,13 @@ def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, E
                 continue
 
         ix, iy = int(round(x)), int(round(y))
-        stamp = plotdata[max(0,iy-AP_R):iy+AP_R, max(0,ix-AP_R):ix+AP_R]
-        if stamp.size == 0 or np.any(stamp > SAT_LIMIT):
-            continue
+        r = max(AP_R, CHECK_RADIUS)
+        stamp = plotdata[max(0,iy-r):iy+r+1, max(0,ix-r):ix+r+1]
+        core = plotdata[max(0,iy-6):iy+7, max(0,ix-6):ix+7]
+        if stamp.size == 0 or core.size == 0 or not np.all(np.isfinite(core)):
+            continue        # off the image, or blank (NaN) pixels at the star: saturated or masked
+        if np.nanmax(stamp) > peak_max:
+            continue        # it, or a neighbour within CHECK_RADIUS, is too bright
 
         ap = CircularAperture((x, y), r=AP_R)
         an = CircularAnnulus((x, y), r_in=AP_R+10, r_out=AP_R+15)
@@ -120,17 +161,44 @@ def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, E
         source_sum = ap_stats.sum - bkg_stats.median * ap.area
         noise = np.sqrt(ap_stats.sum + ap.area * bkg_stats.std**2)
 
-        gmag = float(gaia['Gmag'][i])
-        if not (MAG_RANGE[0] <= gmag <= MAG_RANGE[1]):
-            continue
-
         if source_sum <= 0 or noise <= 0:
             continue
 
         snr = source_sum / noise
-        candidates.append({'x': x, 'y': y, 'snr': snr, 'gmag': float(gaia['Gmag'][i])})
+        candidates.append({'x': x, 'y': y, 'snr': snr, 'gmag': float(gaia['Gmag'][i]),
+                           'bp_rp': float(colour[i]), 'peak': float(np.nanmax(stamp))})
 
     candidates = sorted(candidates, key=lambda c: c['snr'], reverse=True)
+
+    # the target's own S/N, measured the same way, sets the floor for the colour preference
+    tap = CircularAperture((float(target_x), float(target_y)), r=AP_R)
+    tan = CircularAnnulus((float(target_x), float(target_y)), r_in=AP_R+10, r_out=AP_R+15)
+    tsum = ApertureStats(plotdata, tap).sum
+    tsrc = tsum - ApertureStats(plotdata, tan, sigma_clip=sigclip).median * tap.area
+    tnoise = np.sqrt(max(tsum, 0) + tap.area * ApertureStats(plotdata, tan, sigma_clip=sigclip).std**2)
+    target_snr = tsrc / tnoise if tnoise > 0 and tsrc > 0 else 0.0
+    snr_floor = colour_min_snr * target_snr
+
+    # colour preference: the tightest window holding at least n_use good stars goes first
+    def in_window(c, wdw):
+        return (np.isfinite(c['bp_rp']) and abs(c['bp_rp'] - target_colour) <= wdw
+                and c['snr'] >= snr_floor)
+    window = None
+    if np.isfinite(target_colour):
+        for wdw in colour_windows:
+            if sum(in_window(c, wdw) for c in candidates) >= n_use:
+                window = wdw
+                break
+    if window is not None:
+        close = [c for c in candidates if in_window(c, window)]
+        candidates = close + [c for c in candidates if c not in close]
+        print(f"Comparison stars: colour within {window} mag of the target's BP-RP and S/N at least "
+              f"{snr_floor:.0f} ({len(close)} such stars), then by S/N; peak below {peak_max:.0f} ADU")
+    else:
+        why = ('colour preference off' if not colour_windows
+               else 'no Gaia colour for the target' if not np.isfinite(target_colour)
+               else f'fewer than {n_use} stars within {colour_windows[-1]} mag of its colour with S/N >= {snr_floor:.0f}')
+        print(f"Comparison stars: by S/N only ({why}); peak below {peak_max:.0f} ADU")
     comp_stars = candidates[:N_STARS]
 
     # ---- OVERRIDE: uncomment below to manually exclude or pick stars ----
@@ -144,10 +212,11 @@ def find_comparison_stars(target_ra, target_dec, src, REF_IMAGE_NAME, N_STARS, E
     # USE = [0, 1, 3, 5, 7]
     # comp_stars = [candidates[i] for i in USE]
 
-    print(f"\nTop 15 candidates (first {N_STARS} auto-selected with *):")
+    print(f"\nTop 15 candidates (first {n_use} auto-selected with *):")
     for j, s in enumerate(candidates[:15]):
-        marker = " *" if j < N_STARS else ""
-        print(f"  [{j}] ({s['x']:.2f}, {s['y']:.2f})  G={s['gmag']:.2f}  SNR={s['snr']:.1f}{marker}")
+        marker = " *" if j < n_use else ""
+        print(f"  [{j}] ({s['x']:.2f}, {s['y']:.2f})  G={s['gmag']:.2f}  BP-RP={s['bp_rp']:.2f}  "
+              f"SNR={s['snr']:.1f}  peak={s['peak']:.0f}{marker}")
 
     return comp_stars
 

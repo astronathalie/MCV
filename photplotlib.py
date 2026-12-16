@@ -1067,7 +1067,11 @@ class PhotometryPipeline:
 class LightCurvePlotter:
 
     @staticmethod
-    def plot_relative(file_dir, filt, comp_stars=False, title=None, phase = False, period = None, phase_zero = None, save_path = "", errorshow = True):
+    def plot_relative(file_dir, filt, comp_stars=False, title=None, phase = False, period = None, phase_zero = None, save_path = "", errorshow = True,
+                      comp_labels=None):
+        """comp_labels: what to call each comparison star in the plot's key, in the
+        order they were used (photstars passes the check-plot numbers, which are what
+        use/exclude take); default: the photometry's own numbers, star 1, star 2, ..."""
         # If filters are not provided, set it to ['g', 'r', 'i']
         if phase == True:
             comp_stars = False
@@ -1159,19 +1163,38 @@ class LightCurvePlotter:
             print('No i filter data found. Skipping i filter.')
 
         # If comp_stars is True, plot the comparison stars (however many there are)
+        comp_handles = {}
+        # comparison-star colours: blue, orange, purple, brown, a lighter green than the
+        # target's g, cyan, olive, grey (no red: that's the target's r)
+        comp_colours = ['C0', 'C1', 'C4', 'C5', 'C2', 'C9', 'C8', 'C7']
+        comp_colour = lambda i: comp_colours[(i - 1) % len(comp_colours)]
         if comp_stars:
             for band in ('g', 'r', 'i'):
                 try:
                     lc = pd.read_csv(file_dir + '/' + title + f'Results_{band}.csv')
                     lc = lc.sort_values(by=['Julian_Date'])
                     for i in PhotometryPipeline._comp_numbers(lc):
-                        plt.scatter(lc['Julian_Date'], lc[f'star_{i}_relflux']/np.mean(lc[f'star_{i}_relflux']),
-                                    alpha=0.2, color=f'C{(i - 1) % 10}')
+                        h = plt.scatter(lc['Julian_Date'], lc[f'star_{i}_relflux']/np.mean(lc[f'star_{i}_relflux']),
+                                        alpha=0.2, color=comp_colour(i))
+                        comp_handles.setdefault(i, h)
                 except FileNotFoundError:
                     print(f'No {band} filter data found. Skipping {band} filter.')
 
         plt.ylabel('Normalized Relative Flux')
-        plt.legend()
+        target_key = plt.legend()
+        # Key for the comparison stars, beside the plot: the check-plot numbers when
+        # photstars passes them (comp_labels), else the photometry's own numbering
+        if comp_handles:
+            from matplotlib.lines import Line2D
+            order = sorted(comp_handles)
+            if comp_labels is not None and len(comp_labels) >= len(order):
+                names, key_title = [str(comp_labels[i - 1]) for i in order], 'Comp stars\n(check-plot no.)'
+            else:
+                names, key_title = [f'star {i}' for i in order], 'Comp stars'
+            proxies = [Line2D([], [], marker='o', linestyle='', color=comp_colour(i), alpha=0.2) for i in order]
+            plt.gca().add_artist(target_key)
+            plt.legend(proxies, names, title=key_title, loc='upper left', bbox_to_anchor=(1.01, 1),
+                       fontsize=9, title_fontsize=9, borderaxespad=0)
         # convert ut to JD
         # ut_start = '2025-05-16T04:30:00'
         # ut_end = '2025-05-16T08:42:30'
@@ -1191,10 +1214,10 @@ class LightCurvePlotter:
             plt.title(title)
         title = title.replace(' ', '_')
         if phase:
-            plt.savefig(save_path + "/"  + title +"_" + "_phased.png")
+            plt.savefig(save_path + "/"  + title +"_" + "_phased.png", bbox_inches='tight')
             plt.show()
         else:
-            plt.savefig(save_path + "/" + title +"_" + "_unphased.png")
+            plt.savefig(save_path + "/" + title +"_" + "_unphased.png", bbox_inches='tight')
             plt.show()
 
 

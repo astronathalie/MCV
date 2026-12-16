@@ -33,8 +33,10 @@ VIZIER_SERVERS = ["vizier.cds.unistra.fr", "vizier.cfa.harvard.edu", "vizier.idi
 
 _errors = [requests.exceptions.RequestException, ConnectionError, TimeoutError]
 try:
-    from pyvo.dal import DALServiceError
-    _errors.append(DALServiceError)
+    # DALAccessError is the parent of every pyvo server error: DALServiceError,
+    # DALFormatError, and DALQueryError (e.g. SIMBAD's "TAP service too busy")
+    from pyvo.dal.exceptions import DALAccessError
+    _errors.append(DALAccessError)
 except ImportError:
     pass
 SERVER_ERRORS = tuple(_errors)

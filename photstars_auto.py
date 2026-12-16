@@ -72,6 +72,8 @@ TRANS_FLOOR = 0.5      # default: drop frames below this transparency (not with 
 TRANS_LABELS = (0.8, 0.9)  # default: label (keep) frames below these transparencies
 EDGE_BUFFER = 100
 SAT_LIMIT = 35000
+SAT_TRIGGER = 60000    # the photometry drops a frame if a pixel in a star's aperture is above this
+SAT_CHECK_RADIUS = 25  # px around each comparison candidate checked against SAT_TRIGGER on every frame
 COMP_AP_R = 8
 MIN_SEP_TARGET = 30
 N_CANDIDATES = 15      # comparison-star candidates shown (numbered) in the check plot
@@ -249,6 +251,43 @@ def plot_check(ref, star, target_ra, target_dec, candidates, used, vsx_table, ti
     plt.show()
 
 
+def drop_saturating(candidates, ref, paths, pipe):
+    """Remove comparison candidates that would trip the photometry's saturation check
+    (a pixel above SAT_TRIGGER, or blank pixels at the star) on ANY frame, anywhere
+    within SAT_CHECK_RADIUS of the star (its aperture, centroid wander and sky ring).
+    Positions go through each frame's WCS, so drift doesn't matter.
+    Returns (kept candidates, [(candidate, frames tripped, brightest pixel), ...])."""
+    if not candidates:
+        return candidates, []
+    w0 = WCS(_header(ref)).celestial
+    sky = w0.pixel_to_world(np.array([c['x'] for c in candidates]), np.array([c['y'] for c in candidates]))
+    hits = np.zeros(len(candidates), int)
+    worst = np.zeros(len(candidates))
+    r = SAT_CHECK_RADIUS
+    for p in paths:
+        try:
+            data = pipe._get_data(p)
+            px, py = WCS(_header(p)).celestial.world_to_pixel(sky)
+        except Exception:
+            continue
+        ny, nx = data.shape
+        for i, (x, y) in enumerate(zip(np.atleast_1d(px), np.atleast_1d(py))):
+            if not (np.isfinite(x) and np.isfinite(y)):
+                continue
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            if not (0 <= ix < nx and 0 <= iy < ny):
+                continue
+            box = data[max(0, iy - r):iy + r + 1, max(0, ix - r):ix + r + 1]
+            core = data[max(0, iy - 6):iy + 7, max(0, ix - 6):ix + 7]
+            peak = np.nanmax(box) if np.isfinite(box).any() else np.inf
+            if peak > SAT_TRIGGER or not np.all(np.isfinite(core)):
+                hits[i] += 1
+                worst[i] = max(worst[i], peak)
+    kept = [c for c, h in zip(candidates, hits) if h == 0]
+    removed = [(c, int(h), float(wv)) for c, h, wv in zip(candidates, hits, worst) if h > 0]
+    return kept, removed
+
+
 def choose_comparison_stars(candidates, use=None, exclude=None, n_comp=N_STARS):
     """Indices (into candidates) of the comparison stars to use: the best n_comp
     by S/N, or exactly `use`, or the best n_comp after dropping `exclude`."""
@@ -397,9 +436,21 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            candidates = cc.find_comparison_stars(target_ra, target_dec, src, ref, max(N_CANDIDATES, n_comp + 5),
-                                                  EDGE_BUFFER, MIN_SEP_TARGET, COMP_AP_R, SAT_LIMIT)
+            candidates = cc.find_comparison_stars(target_ra, target_dec, src, ref, max(N_CANDIDATES, n_comp + 5) + 10,
+                                                  EDGE_BUFFER, MIN_SEP_TARGET, COMP_AP_R, SAT_LIMIT,
+                                                  n_use=n_comp)
         print('  ' + buf.getvalue().split('\nTop')[0].strip().replace('\n', '\n  '))
+        # never pick a star that would trip the saturation check on any frame of the night
+        # every frame of the night, whatever --filters says, so star numbers don't change
+        # between a --check run and a later --use/--exclude run with other filters
+        night_paths = [f['path'] for f in fs]
+        candidates, removed = drop_saturating(candidates, ref, night_paths, pipe)
+        for c, h, peak in removed:
+            print(f"  Not using the star at ({c['x']:.0f}, {c['y']:.0f}), G={c['gmag']:.2f}: it would trip the "
+                  f"saturation check on {h} of {len(night_paths)} frames "
+                  + (f"(up to {peak:.0f} ADU within {SAT_CHECK_RADIUS} px)" if np.isfinite(peak)
+                     else "(blank pixels at the star)"))
+        candidates = candidates[:max(N_CANDIDATES, n_comp + 5)]
         if len(candidates) == 0:
             print('  No comparison stars found; skipping this night')
             continue
@@ -408,11 +459,12 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         print(f'  Comparison-star candidates ({how}; * = in use):')
         for k, c in enumerate(candidates):
             print(f"    [{k:2d}] ({c['x']:7.1f}, {c['y']:7.1f})  G={c['gmag']:5.2f}  "
-                  f"SNR={c['snr']:7.1f}{'  *' if k in used else ''}")
+                  f"BP-RP={c.get('bp_rp', float('nan')):5.2f}  SNR={c['snr']:7.1f}{'  *' if k in used else ''}")
         with open(os.path.join(outdir, f'{title}_comparison_candidates.csv'), 'w') as fh:
-            fh.write('number,x,y,Gmag,snr,used\n')
+            fh.write('number,x,y,Gmag,bp_rp,snr,peak,used\n')
             for k, c in enumerate(candidates):
-                fh.write(f"{k},{c['x']:.4f},{c['y']:.4f},{c['gmag']:.3f},{c['snr']:.2f},{int(k in used)}\n")
+                fh.write(f"{k},{c['x']:.4f},{c['y']:.4f},{c['gmag']:.3f},{c.get('bp_rp', float('nan')):.3f},"
+                         f"{c['snr']:.2f},{c.get('peak', float('nan')):.0f},{int(k in used)}\n")
         comp_stars = [candidates[k] for k in used]
         config_path = cc.write_config(comp_stars, lookup, period or 0, phased,
                                       phase_zero if phase_zero is not None else 0, ref, outdir + os.sep)
@@ -529,7 +581,8 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         with plots.capture(None):
             LightCurvePlotter.plot_relative(file_dir=outdir, filt=used_bands, title=title, phase=phased,
                                             comp_stars=True, phase_zero=config_data['PHASE_ZERO'],
-                                            period=config_data['PERIOD'], save_path=outdir, errorshow=True)
+                                            period=config_data['PERIOD'], save_path=outdir, errorshow=True,
+                                            comp_labels=list(used))
         with plots.capture(os.path.join(outdir, f'{title}_absolute.png')):
             LightCurvePlotter.plot_absolute(file_dir=outdir, title=title, filt=used_bands, phase=phased,
                                             phase_zero=config_data['PHASE_ZERO'], period=config_data['PERIOD'])
