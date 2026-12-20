@@ -1,3 +1,4 @@
+from quietlog import detail
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -49,7 +50,7 @@ def load_config(config_file, DATE):
     nums = [float(x) for x in stars.strip("[]").replace("'", "").replace(" ", "").split(",")]
     star_coords = list(zip(nums[::2], nums[1::2]))
 
-    print("Config file read.")
+    detail("Config file read.")
 
     return {
         "TARGET_NAME":     target_name,

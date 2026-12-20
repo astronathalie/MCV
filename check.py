@@ -77,8 +77,9 @@ def get_target_coordinates(TARGET_NAME, REFERENCE_IMAGE, non_sid=False, non_sid_
     """
     # get the ra, dec coordinates of the target
     if not non_sid:
-        Simbad.add_votable_fields('pmra', 'pmdec')
-        result = Simbad.query_object(TARGET_NAME)
+        result = mirror_fallback.simbad_object(TARGET_NAME)
+        if result is None:
+            raise ValueError(f"SIMBAD doesn't know '{TARGET_NAME}'")
 
         src = SkyCoord(
             ra=result['ra'][0],

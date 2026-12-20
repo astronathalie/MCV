@@ -5,7 +5,11 @@ import sys, glob, os, re, pandas as pd
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-src, out = sys.argv[1], sys.argv[2]
+if len(sys.argv) != 3:
+    sys.exit('Usage: photstars2xlsx <folder with PhotStars results> <output.xlsx>')
+src, out = os.path.expanduser(sys.argv[1]), os.path.expanduser(sys.argv[2])
+if not os.path.isdir(src):
+    sys.exit(f'No such folder: {src}')
 rows = []
 for f in sorted(glob.glob(os.path.join(src, '**', '*Results_Cal_*.csv'), recursive=True)):
     m = re.search(r'^(.+?)_(\d{4}-\d{2}-\d{2})_?Results_Cal_([^.]+)\.csv$', os.path.basename(f))
@@ -18,6 +22,17 @@ for f in sorted(glob.glob(os.path.join(src, '**', '*Results_Cal_*.csv'), recursi
         'JD': d.Julian_Date, 'mag': d.target_mag, 'mag_err': d.target_mag_error,
         'norm_rel_flux': d.norm_target_rel_flux, 'norm_rel_flux_err': d.norm_target_rel_flux_error,
         'source_file': d.file.map(os.path.basename)}))
+if not rows:
+    found = sorted(glob.glob(os.path.join(src, '**', '*Results*.csv'), recursive=True))
+    msg = [f'No calibrated PhotStars results found under {src}',
+           '  (looking in it and every subfolder for <target>_<YYYY-MM-DD>Results_Cal_<filter>.csv).']
+    if found:
+        msg.append('  Results files that are there, but are not calibrated (Results_Cal_) ones:')
+        msg += ['    ' + os.path.relpath(f, src) for f in found[:8]]
+        msg.append('  Calibrated magnitudes need zero points in the image headers: run calczp --rewrite, then photstars.')
+    else:
+        msg.append('  No PhotStars results files at all there: check the folder.')
+    sys.exit('\n'.join(msg))
 lc = pd.concat(rows).sort_values(['target', 'night', 'JD']).reset_index(drop=True)
 summ = lc.groupby(['target', 'night', 'filter']).agg(
     n_exp=('JD', 'size'), JD_start=('JD', 'min'), JD_end=('JD', 'max'),

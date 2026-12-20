@@ -39,6 +39,9 @@ import random as random
 import math
 from scipy.optimize import curve_fit
 
+import quietlog
+from quietlog import detail, once   # detail: log only (screen with --verbose); once: repeats go to the log
+
 SDSS_BANDS = ('u', 'g', 'r', 'i', 'z')
 
 # File types to pick up when given a folder (.fz = fpack-compressed)
@@ -165,7 +168,7 @@ def mast_ps1_catalog(region, width, height, mag_column, mag_lo, mag_hi):
         except (requests.exceptions.Timeout, requests.exceptions.HTTPError,
                 requests.exceptions.ConnectionError) as e:
             last_err = e
-            print(f"MAST cone of {radius:.2f} deg failed ({e.__class__.__name__}); trying smaller")
+            once(f"MAST cone of {radius:.2f} deg failed ({e.__class__.__name__}); trying smaller")
             continue
         if not r.text.strip() or r.text.lstrip().startswith('<'):
             return Table()
@@ -222,8 +225,8 @@ def cached_catalog(wcs, filter, PS, fetch, image_path=None):
             if f == filter and ps == PS and shape == (ny, nx):
                 sep = centre.separation(c).deg
                 if sep <= CATALOG_REUSE_TOL:
-                    print(f"Reusing catalogue from {os.path.basename(str(src))} "
-                          f"(field centre {sep * 60:.2f}' away)")
+                    detail(f"Reusing catalogue from {os.path.basename(str(src))} "
+                           f"(field centre {sep * 60:.2f}' away)")
                     return result
     result = fetch()
     catalog = result[0]
@@ -254,7 +257,7 @@ class SDSS_catalog:
 
     def get_catalog(self, wcs, filter, mag_range=(12, 16), num_sources=200, mag_limit=20):
         """Mirror version: no SDSS; Pan-STARRS straight away (see get_pan_starrs_catalog)."""
-        print("Pan-STARRS from MAST, then the VizieR mirrors (Mirror version: no SDSS, no CDS)")
+        detail("Pan-STARRS from MAST, then the VizieR mirrors (Mirror version: no SDSS, no CDS)")
         job = self.get_pan_starrs_catalog(wcs, filter, mag_range, num_sources=500, mag_limit=mag_limit)
         return job, True
 
@@ -263,11 +266,11 @@ class SDSS_catalog:
         else VizieR at Harvard, else VizieR in South Africa (never CDS)."""
         try:
             t = mast_ps1_catalog(region, width, height, mag_column, mag_lo, mag_hi)
-            print(f"MAST returned {len(t)} Pan-STARRS stars")
+            detail(f"MAST returned {len(t)} Pan-STARRS stars")
             if len(t):
                 return t
         except Exception as e:
-            print(f"MAST Pan-STARRS query failed: {e}")
+            once(f"MAST Pan-STARRS query failed: {e}")
         for server in MIRROR_VIZIER_SERVERS:
             v = Vizier(columns=['objID', 'RAJ2000', 'DEJ2000', mag_column, 'gmag', 'rmag'],
                        column_filters={mag_column: f">{mag_lo} & <{mag_hi}"},
@@ -279,12 +282,12 @@ class SDSS_catalog:
             try:
                 r = v.query_region(region, width=width*u.deg, height=height*u.deg, catalog='II/349/ps1')
             except Exception as e:
-                print(f"VizieR {server} failed ({e.__class__.__name__})")
+                once(f"VizieR {server} failed ({e.__class__.__name__})")
                 continue
             if r is not None and len(r) > 0 and len(r[0]) > 0:
-                print(f"VizieR {server} returned {len(r[0])} Pan-STARRS stars")
+                detail(f"VizieR {server} returned {len(r[0])} Pan-STARRS stars")
                 return r[0]
-            print(f"VizieR {server} gave no Pan-STARRS stars")
+            once(f"VizieR {server} gave no Pan-STARRS stars")
         return None
 
     def get_pan_starrs_catalog(self, wcs, filter, mag_range=(12, 16), num_sources=300, mag_limit=20):
@@ -360,9 +363,9 @@ class ImageProcessor:
         except:
             try:
                 fwhmval = (float(str(self.header['FWHMH'])) + float(str(self.header['FWHMV']))) / 2
-                print('No FWHM found, using horizontal/vertical average')
+                detail('No FWHM found, using horizontal/vertical average')
             except:
-                print('No FWHM data in header, defaulting to 8px')
+                detail('No FWHM data in header, defaulting to 8px')
                 fwhmval = 8
 
         daofind = DAOStarFinder(fwhm=fwhmval, threshold=15 * std, exclude_border=True)
@@ -428,7 +431,7 @@ class ImageProcessor:
         filter = band_from_header(self.header)
         if filter is None:
             raise ValueError(f"FILTER '{self.header.get('FILTER')}' has no SDSS/Pan-STARRS band (needs u, g, r, i or z)")
-        print(f"Using catalogue band: {filter}")
+        detail(f"Using catalogue band: {filter}")
         sdss_data, color, PS = self.sdss_check(filter=filter)
         if len(sdss_data) == 0:
             raise ValueError('No SDSS/Pan-STARRS sources found')
@@ -457,7 +460,7 @@ class ImageProcessor:
                     good = ~(np.any(div, axis=1) if div.ndim == 2 else div)
                 else:
                     good[div] = False
-            print(f"catalogue positions: {len(radec)}, kept={good.sum()}")
+            detail(f"catalogue positions: {len(radec)}, kept={good.sum()}")
             xy = e.best_solution[good]
             mags = mags[good]
         n_cat = len(xy)
@@ -538,9 +541,9 @@ class ImageProcessor:
                 if np.any(d > r_self):
                     good[k] = False
                     n_crowded += 1
-        print(f"Catalogue stars: {n_cat} in catalogue, {n_on} on the image, {blended.sum()} blended, "
-              f"{n_faint} too faint, {n_crowded} with a neighbour in the sky annulus, {good.sum()} used "
-              f"(WCS offset {offset[0]:+.2f}, {offset[1]:+.2f} px)")
+        detail(f"Catalogue stars: {n_cat} in catalogue, {n_on} on the image, {blended.sum()} blended, "
+               f"{n_faint} too faint, {n_crowded} with a neighbour in the sky annulus, {good.sum()} used "
+               f"(WCS offset {offset[0]:+.2f}, {offset[1]:+.2f} px)")
         if good.sum() < MIN_STARS:
             raise ValueError(f'Not enough catalogue stars could be centred ({good.sum()}, need {MIN_STARS})')
         return {'xy': cxy[good], 'mag': mags[good]}
@@ -604,7 +607,7 @@ class ImageProcessor:
         sdss_sources = []
         color = []
 
-        print(catalog.colnames)
+        detail(catalog.colnames)
         for row in catalog:
             try:
                 ra, dec, mag, clean = row['ra'], row['dec'], row[filter], row['clean']
@@ -670,7 +673,7 @@ class ImageProcessor:
 
         # egain = self.header['EGAIN',0.25]
         # gain = 4*egain
-        gain = 1
+        gain = 1.76   # e-/ADU, the same as photstars (GAIN), so ZMAG is per electron
 
         bkgmean = np.array(bkgmean)
         ap_flux = gain*phot_table['aperture_sum'] - (gain*bkgmean * apertures.area)
@@ -701,8 +704,8 @@ class ImageProcessor:
         ap_maglist = ap_mag[keep]
         sdss_maglist = sdss_mags[keep]
         zmaglist = sdss_maglist - ap_maglist
-        print(f"Stars used: {n_stars} of {len(ap_mag)} matched "
-              f"({CLIP_SIGMA:g}-sigma clipped)")
+        detail(f"Stars used: {n_stars} of {len(ap_mag)} matched "
+               f"({CLIP_SIGMA:g}-sigma clipped)")
 
         # Free-slope fit: quality check only, never used for the zero point
         if not np.isfinite(slope):
@@ -712,7 +715,7 @@ class ImageProcessor:
                   f"the photometry is suspect (sky subtraction, saturation, mismatched stars?) "
                   f"and ZMAG {zmag:.3f} should not be trusted")
         else:
-            print(f"Free-fit slope {slope:.3f} (quality check only; ZMAG uses slope = 1)")
+            detail(f"Free-fit slope {slope:.3f} (quality check only; ZMAG uses slope = 1)")
 
         if args.plot:
             xs = np.array([ap_maglist.min(), ap_maglist.max()])
@@ -770,6 +773,8 @@ if __name__ == "__main__":
     parser.add_argument("--rewrite", action="store_true", help="Recalculate and overwrite an existing ZMAG in the FITS header.")
     parser.add_argument("--writeAVG", action="store_true", help="Same as --write (kept so old commands still work).")
     parser.add_argument("--rewriteAVG", action="store_true", help="Same as --rewrite (kept so old commands still work).")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print every step (default: results and warnings; "
+                        "everything is in calczp_log.txt next to the images either way).")
     args = parser.parse_args()
     # Files are only modified when one of these flags is given
     write_any = args.write or args.writeAVG or args.rewrite or args.rewriteAVG
@@ -788,6 +793,10 @@ if __name__ == "__main__":
             raise SystemExit(1)
 
     files = sorted(set(files))
+    import shlex, sys
+    quietlog.start('calczp-mirror', args.verbose, shlex.join(['calczp-mirror'] + sys.argv[1:]))
+    if files:
+        quietlog.log_to(os.path.join(os.path.dirname(os.path.abspath(files[0])), 'calczp_log.txt'))
     print(f"Found {len(files)} file(s)")
 
     rewriting = args.rewrite or args.rewriteAVG
@@ -796,11 +805,11 @@ if __name__ == "__main__":
     for file in files:
         # Without --rewrite/--rewriteAVG, leave images that already have a ZMAG alone
         if not rewriting and 'ZMAG' in read_image_header(file):
-            print(f"File {file} already has ZMAG in the header.")
+            detail(f"File {file} already has ZMAG in the header.")
             skipped.append((file, 'already has ZMAG'))
             continue
 
-        print(f"Calculating ZMAG for {file}")
+        detail(f"Calculating ZMAG for {file}")
         try:
             processor = ImageProcessor(file, PS=args.PS1)
             processor.compute_fwhm_pixel_method(processor.catalog_positions(), write_header=write_any)
@@ -825,12 +834,17 @@ if __name__ == "__main__":
                 'ZMAGN': (n_stars, 'Number of stars used for ZMAG'),
             })
 
-        print(f"ZMAG: {zmag} ± {zmag_err}   (ZMAGSTD: {zmag_std}, {n_stars} stars, slope held at 1)")
+        print(f"{os.path.basename(file)}  ZMAG: {zmag} ± {zmag_err}   (ZMAGSTD: {zmag_std}, {n_stars} stars)")
         done.append((file, zmag if write_any else None))
 
     print("\n===== Summary =====")
     print(f"Done: {len(done)}   Skipped: {len(skipped)}")
     for file, value in done:
-        print(f"  OK    {os.path.basename(file)}" + (f"  ZMAG written: {value}" if value is not None else ""))
+        detail(f"  OK    {os.path.basename(file)}" + (f"  ZMAG written: {value}" if value is not None else ""))
+    have = sum(why == 'already has ZMAG' for _, why in skipped)
+    if have:
+        print(f"  {have} already had a ZMAG and were left alone (--rewrite replaces them)")
     for file, why in skipped:
-        print(f"  SKIP  {os.path.basename(file)}  ({why})")
+        (detail if why == 'already has ZMAG' else print)(f"  SKIP  {os.path.basename(file)}  ({why})")
+    if quietlog.path():
+        print(f"Full log: {quietlog.path()}")

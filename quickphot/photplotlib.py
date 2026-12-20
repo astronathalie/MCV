@@ -35,6 +35,7 @@ import glob
 from astropy.time import Time
 from photutils.profiles import RadialProfile
 import warnings
+from quietlog import detail, once  # detail: log only (screen with --verbose); once: repeats go to the log
 import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 warnings.filterwarnings('ignore')
 from astropy.visualization import ZScaleInterval, ImageNormalize
@@ -44,7 +45,7 @@ from astroquery.simbad import Simbad
 # Rough zero points for the RLMT 0.5 m (mag giving 1 e-/s, no airmass correction),
 # used only when an image header has no ZMAG. Estimated from the AB photon flux,
 # ~1400 cm^2 collecting area and ~45% total throughput; good to roughly +/-0.3 mag.
-GENERIC_ZP = {'g': 22.5, 'r': 22.3, 'i': 21.9}
+GENERIC_ZP = {'g': 22.9, 'r': 22.3, 'i': 21.3}
 GENERIC_ZP_ERR = 0.3
 
 RESULT_COLUMNS = ['name', 'file', 'filter', 'Julian_Date', 'BJD_TDB', 'mag', 'mag_error',
@@ -163,7 +164,7 @@ class PhotometryPipeline:
             ap_stats = ApertureStats(data, CircularAperture((x0, y0), r=10), sigma_clip=SigmaClip(sigma=3))
             x0, y0 = ap_stats.centroid
             if np.isnan(x0) or np.isnan(y0):
-                print(f"  FWHM centroid failed for star at {x0}, {y0} on image {image}, skipping")
+                detail(f"  FWHM centroid failed for star at {x0}, {y0} on image {image}, skipping")
                 continue
             x0,y0 = int(x0), int(y0)
             # stamp boundary check
@@ -214,7 +215,7 @@ class PhotometryPipeline:
             if not files and os.path.exists(pattern):
                 files = [pattern]
             if not files:
-                print(f"{name}: no images match {pattern}")
+                once(f"{name}: no images match {pattern}")
                 continue
             rows += [(name, f, ra, dec) for f in files]
         return rows
@@ -224,14 +225,10 @@ class PhotometryPipeline:
         if ra is not None and dec is not None:
             return SkyCoord(ra=float(ra) * u.deg, dec=float(dec) * u.deg, frame='icrs')
         if name not in self._simbad_cache:
-            try:
-                Simbad.add_votable_fields('pmra', 'pmdec')
-            except Exception:
-                pass
             lookup = self.simbad_names.get(name, name)
-            result = Simbad.query_object(lookup)
-            if result is None or len(result) == 0:
-                raise ValueError(f"SIMBAD could not resolve '{lookup}'; give RA and Dec instead")
+            result = mirror_fallback.simbad_object(lookup)
+            if result is None:
+                raise ValueError(f"couldn't find '{lookup}' by name (SIMBAD and other catalogues); give RA and Dec instead")
             self._simbad_cache[name] = result
         result = self._simbad_cache[name]
         ra0, dec0 = float(result['ra'][0]), float(result['dec'][0])
@@ -294,7 +291,7 @@ class PhotometryPipeline:
             ap_r, an_i, an_o = self.ap_radius, self.an_inner, self.an_outer
             notes.append('FWHM failed, fixed aperture used')
         if ap_r > 20:
-            print(f"Warning: aperture radius {ap_r} is larger than 20 pixels. Check the image {im}.")
+            once(f"Warning: aperture radius {ap_r} is larger than 20 pixels. Check the image {im}.")
         row.update({'fwhm': medianfwhm, 'ap_r': ap_r, 'an_inner': an_i, 'an_outer': an_o})
 
         sigclip = SigmaClip(sigma=3., maxiters=10)
@@ -315,7 +312,7 @@ class PhotometryPipeline:
 
         # Recentroid the aperture
         if bkg_stats.median > ap_stats.mean:
-            print("Background too high, recentroiding")
+            detail("Background too high, recentroiding")
             an = CircularAnnulus((x, y), r_in=an_i + 10, r_out=an_o + 10)
             bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
         sub = data - bkg_stats.median
@@ -326,7 +323,7 @@ class PhotometryPipeline:
             if np.isnan(x) or np.isnan(y):
                 raise ValueError
         except Exception:
-            print(f"  → centroid failed for {name} on image {im}, trying again")
+            detail(f"  → centroid failed for {name} on image {im}, trying again")
             x, y = x0, y0
             ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
             x, y = float(ap_stats.centroid[0]), float(ap_stats.centroid[1])
@@ -359,9 +356,9 @@ class PhotometryPipeline:
         row.update({'flux': source_sum, 'flux_error': error, 'background': bkg_sum})
 
         if source_sum < 0:
-            print(f"  {name}, pos=({x:.1f},{y:.1f}), "
-                  f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                  f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, gain={gain}")
+            detail(f"  {name}, pos=({x:.1f},{y:.1f}), "
+                   f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
+                   f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, gain={gain}")
             notes.append('negative flux')
         else:
             mag_inst = -2.5 * np.log10(source_sum / exptime)
@@ -376,8 +373,8 @@ class PhotometryPipeline:
                     zp_source = 'generic'
                     notes.append('generic zero point (rough)')
             if zpmag is None or zpmag_err is None:
-                print(f"No zero point for {im}: no {self.zmag_key}/{self.zmagerr_key} in header "
-                      f"and no generic zero point for filter {hdr.get('FILTER')!r}")
+                detail(f"No zero point for {im}: no {self.zmag_key}/{self.zmagerr_key} in header "
+                       f"and no generic zero point for filter {hdr.get('FILTER')!r}")
                 notes.append(f'no {self.zmag_key} in header and no generic zero point for this filter')
             else:
                 row.update({'zmag': zpmag, 'zmag_error': zpmag_err, 'zp_source': zp_source,
@@ -416,10 +413,10 @@ class PhotometryPipeline:
                 row = {'name': name, 'file': im, 'note': f'error: {e}'}
             mag = row.get('mag', np.nan)
             if mag is not None and np.isfinite(mag):
-                print(f"{name}  {os.path.basename(im)}  {row.get('filter')}: "
-                      f"{mag:.3f} ± {row['mag_error']:.3f}")
+                detail(f"{name}  {os.path.basename(im)}  {row.get('filter')}: "
+                       f"{mag:.3f} ± {row['mag_error']:.3f}")
             else:
-                print(f"{name}  {os.path.basename(im)}: no magnitude ({row.get('note', '')})")
+                detail(f"{name}  {os.path.basename(im)}: no magnitude ({row.get('note', '')})")
             all_results.append(row)
 
         results_df = pd.DataFrame(all_results)
@@ -427,7 +424,7 @@ class PhotometryPipeline:
         results_df = results_df[cols + [c for c in results_df.columns if c not in cols]]
         if save:
             results_df.to_csv(save, index=False)
-            print('Results saved to', save)
+            detail('Results saved to', save)
         return results_df
 
 

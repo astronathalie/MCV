@@ -30,14 +30,24 @@ the clearest 20% of frames, as in cloudphot. By default frames below 50% are
 dropped, and frames at 50-80% and 80-90% are kept but labelled: in the printed
 summary, in a 'cloud' column of the Results CSV, and shaded in the cloud plot,
 <title>_cloud_<filter>.png (its bottom panel is the target's light curve).
+Sudden bad seeing: a frame whose FWHM jumps to more than 3x the median of the 10 frames
+before it is dropped too (--seeing 2 is stricter; --seeing 0 turns it off).
 --trans 80 / --trans 90 drops everything below that instead; --trans 0 keeps
 every frame; --plainsum (the old behaviour) also keeps every frame. Dropped frames
 are measured once, then the photometry is redone without them, so nothing
 downstream sees them. Each filter also gets <title>_transparency_<filter>.csv
 (every frame, its transparency, label and whether it was used).
 
+Fixed aperture: --aperture 8 measures every star on every frame with an 8 px
+radius aperture, instead of one that follows each frame's FWHM (notebook:
+fixed_aperture=8).
+
+On the screen: results and warnings. --verbose (-v) prints every step. Everything is in
+<title>_log.txt in the results folder either way (each run is added to it).
+
 Results go to <folder>/photstars_<star>_<date>/ : the config file, the CSVs,
-the reference-image check plot and the light-curve plots.
+the reference-image check plot and the light-curve plots. With a fixed aperture
+the folder is photstars_<star>_<date>_ap8/, so the usual results aren't overwritten.
 """
 import os
 import re
@@ -47,6 +57,9 @@ import warnings
 
 import numpy as np
 import pandas as pd
+
+import quietlog
+from quietlog import detail   # log only, unless --verbose
 from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
@@ -68,7 +81,12 @@ N_STARS = 5            # comparison stars to use (default; n_comp / --ncomp)
 COMBINE = 'robust'     # comparison stars: 'robust' (plain sum that drops/clips misbehaving stars) or 'sum' (--plainsum)
 COMP_RMS_CUT = 3.0     # drop a comparison star that is this many times noisier than the others
 COMP_FRAME_CLIP = 5.0  # leave a star out of a frame where it is this many sigma off
+RECENTER = True        # centroid each star on each frame; False (--no-recenter): measure exactly
+                       # at the position from each frame's WCS (forced photometry)
 TRANS_FLOOR = 0.5      # default: drop frames below this transparency (not with --plainsum)
+SEEING_JUMP = 3.0      # default: drop a frame whose FWHM is more than this x the median of the frames
+                       # before it (not with --plainsum); 0 = off
+SEEING_FRAMES = 10     # how many frames before it
 TRANS_LABELS = (0.8, 0.9)  # default: label (keep) frames below these transparencies
 EDGE_BUFFER = 100
 SAT_LIMIT = 35000
@@ -106,6 +124,33 @@ def _name_key(star):
     """The name with case and separators (spaces, _, -, +, .) ignored: 'PB 7412',
     'PB_7412', 'pb7412' and 'PB-7412' all give 'pb7412'."""
     return re.sub(r'[\s_\-+.]+', '', str(star).strip()).lower()
+
+
+def parse_coords(text):
+    """(RA, Dec) in degrees if text is a sky position, else None. Takes sexagesimal
+    ('02:42:51.2 +56:41:31', '02 42 51.2 +56 41 31', '02h42m51.2s +56d41m31s', RA in hours)
+    or decimal degrees ('40.7133 56.6920', '40.7133, 56.6920')."""
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    t = str(text).strip().replace(',', ' ')
+    if not t or re.search(r'[a-ce-gi-lnoq-rt-zA-Z]', t.replace('h', '').replace('m', '').replace('s', '').replace('d', '')):
+        return None             # letters other than the h, m, s, d of sexagesimal: a name
+    parts = t.split()
+    try:
+        if len(parts) == 2 and all(re.fullmatch(r'[+-]?\d+(\.\d*)?', x) for x in parts):
+            ra, dec = float(parts[0]), float(parts[1])
+            if not (0 <= ra < 360 and -90 <= dec <= 90):
+                return None
+            c = SkyCoord(ra, dec, unit='deg')
+        elif len(parts) in (2, 6):
+            c = SkyCoord(t, unit=(u.hourangle, u.deg))
+        else:
+            return None
+    except Exception:
+        return None
+    if not (-90 <= c.dec.deg <= 90):
+        return None
+    return float(c.ra.deg), float(c.dec.deg)
 
 
 def find_star_images(folder, star):
@@ -185,7 +230,7 @@ def pick_reference(frames, pipe, star_ra, star_dec):
             fwhm = float(fwhm)
         except Exception:
             continue
-        print(f"    {os.path.basename(f['path'])}: FWHM {fwhm:.2f} px")
+        detail(f"    {os.path.basename(f['path'])}: FWHM {fwhm:.2f} px")
         if np.isfinite(fwhm) and fwhm < best_fwhm:
             best, best_fwhm = f['path'], fwhm
     return best, best_fwhm
@@ -208,7 +253,7 @@ class _Plots:
                 def _show(*a, **k):
                     if save_as:
                         plots.plt.savefig(save_as, dpi=120, bbox_inches='tight')
-                        print(f'  saved {save_as}')
+                        detail(f'  saved {save_as}')
                     if plots.show_figs:
                         plots.real_show(*a, **k)
                     else:
@@ -324,16 +369,22 @@ def _trans_fraction(trans):
 
 # ------------------------------------------------------------------ main entry
 
+@quietlog.logged('photstars')
 def run_photstars(folder, star, filters=None, date=None, out=None, period=None, phase_zero=None,
-                  simbad=None,
+                  simbad=None, coords=None,
                   use=None, exclude=None, check_only=False, trans=None, n_comp=N_STARS,
                   show_plots=True, rdnoise=RDNOISE, gain=GAIN, aperture_radius=AP_R,
                   annulus_inner=AN_I, annulus_outer=AN_O, aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
-                  combine=COMBINE):
+                  combine=COMBINE, recenter=RECENTER, fixed_aperture=None, seeing=None,
+                  verbose=False):
     """
     folder:     folder with the images (subfolders are searched too)
     star:       star name; its images are found by file name (ignoring case and spaces,
                 _ - + .), and it names the results folder
+    coords:     the star's RA and Dec, if you'd rather give them than look the star up in
+                SIMBAD: '02:42:51.2 +56:41:31' (RA in hours) or '40.7133 56.6920' (degrees).
+                The name still finds the files and names the results. A position you give
+                gets no proper-motion correction
     simbad:     the star's name in SIMBAD, if different from the one in the file names
                 (e.g. star='J0140', simbad='LAMOST J014048.15+233836.2'); default: star
                 (spaces as underscores, any case), else by OBJECT/BLKNAME header
@@ -348,11 +399,19 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                 default (None): drop below 50% (TRANS_FLOOR), label 50-80% and 80-90%;
                 0 = keep every frame. With combine='sum' the default keeps every frame;
                 None = keep every frame
+    seeing:     drop frames whose FWHM suddenly jumps to more than this x the median of the 10
+                frames before them; default (None): 3 (SEEING_JUMP), or off with combine='sum'; 0 = off
     n_comp:     number of comparison stars (default 5; ignored when `use` lists them)
     show_plots: show figures (notebook); False = only save them (terminal)
+    recenter:   True (default) centroids each star on each frame; False measures exactly at the
+                position from each frame's WCS (forced photometry; needs a good WCS)
+    fixed_aperture: aperture radius in whole px, the same on every frame, e.g. 8; default (None):
+                it follows each frame's FWHM. Results go to a folder ending in _ap8
     combine:    'robust' (default: the plain sum of the comparison stars, but dropping a star
                 that misbehaves all night and leaving one out of single bad frames) or 'sum'
                 (the old plain sum; --plainsum)
+    verbose:    True prints every step; False (default) prints results and warnings only.
+                Either way everything goes to <title>_log.txt in the results folder
     Returns a list with one dict per night: title, output folder, config, reference image.
     """
     import createconfig as cc
@@ -360,16 +419,32 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
     import check as chk
     from photplotlib import PhotometryPipeline, LightCurvePlotter
 
+    if fixed_aperture is not None and (fixed_aperture != int(fixed_aperture) or fixed_aperture < 1):
+        raise ValueError(f'The fixed aperture radius must be a whole number of pixels, 1 or more '
+                         f'(got {fixed_aperture})')
+    fixed_aperture = int(fixed_aperture) if fixed_aperture is not None else None
     folder = os.path.abspath(os.path.expanduser(folder))
     trans = _trans_fraction(trans)
     # default cut: TRANS_FLOOR, except with the plain sum (the old behaviour: keep everything)
     trans_default = trans is None
     if trans_default:
         trans = TRANS_FLOOR if combine != 'sum' else None
+    if seeing is None:
+        seeing = SEEING_JUMP if combine != 'sum' else 0
+    if seeing and seeing <= 1:
+        raise ValueError(f'seeing must be more than 1 (a frame is dropped when its FWHM is over that many '
+                         f'times the usual), or 0 for off (got {seeing:g})')
     if trans is not None and trans <= 0:
         trans = None                      # --trans 0: keep every frame
-    lookup = simbad or star          # the name SIMBAD is asked about
-    print(f'PhotStars (auto): {star} in {folder}' + (f' (SIMBAD: {lookup})' if simbad else ''))
+    # A position given (no SIMBAD lookup)
+    position = parse_coords(coords) if coords else None
+    if coords and position is None:
+        raise ValueError(f"Couldn't read the coordinates '{coords}': give RA Dec, e.g. "
+                         f"'02:42:51.2 +56:41:31' or '40.7133 56.6920'")
+    lookup = simbad or star          # the name SIMBAD is asked about (not used with a position)
+    print(f'PhotStars (auto): {star} in {folder}'
+          + (f' (position given: {position[0]:.5f}, {position[1]:+.5f})' if position
+             else f' (looked up as {lookup})' if simbad else ''))
     paths = find_star_images(folder, star)
     if not paths:
         examples = []
@@ -402,7 +477,13 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         print(f'  night {n}: {len(fs)} images ({counts})')
 
     # Target position (also used to check the reference image has the star on it)
-    src, target_ra, target_dec = cc.find_target(lookup, obstime=nights[0])   # proper motion to the night observed
+    if position is not None:
+        from astropy.coordinates import SkyCoord
+        target_ra, target_dec = position
+        src = SkyCoord(target_ra, target_dec, unit='deg')
+        print(f'Target: {star} at ({target_ra:.5f}, {target_dec:+.5f}), as given (no proper-motion correction)')
+    else:
+        src, target_ra, target_dec = cc.find_target(lookup, obstime=nights[0])   # proper motion to the night observed
     phased = bool(period) and phase_zero is not None
     plots = _Plots(show_plots)
     done = []
@@ -411,9 +492,13 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         fs = [f for f in frames if f['night'] == night]
         bands = [b for b in (filters or sorted({f['filter'] for f in fs})) if any(f['filter'] == b for f in fs)]
         title = re.sub(r'[^\w.+-]', '_', star.strip().replace(' ', '_')) + '_' + night
-        outdir = os.path.abspath(os.path.expanduser(out)) if out else os.path.join(folder, f'photstars_{title}')
+        outdir = os.path.abspath(os.path.expanduser(out)) if out else os.path.join(
+            folder, f'photstars_{title}' + (f'_ap{fixed_aperture}' if fixed_aperture is not None else ''))
         os.makedirs(outdir, exist_ok=True)
+        quietlog.log_to(os.path.join(outdir, f'{title}_log.txt'))
         print(f'\n=== {title}: filters {", ".join(bands)} -> {outdir}')
+        if fixed_aperture is not None:
+            print(f'  Fixed aperture: radius {fixed_aperture} px on every frame')
 
         images = {b: [f['path'] for f in fs if f['filter'] == b] for b in bands}
         pipe = _AutoPipeline(images, file_dir=outdir, star_list_pix=[], target_name=lookup,
@@ -421,15 +506,19 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                              annulus_inner=annulus_inner, annulus_outer=annulus_outer, gain=gain,
                              aperture_fwhm=aperture_fwhm, aperture_min=aperture_min,
                              comp_combine=combine, comp_rms_cut=COMP_RMS_CUT,
-                             comp_frame_clip=COMP_FRAME_CLIP)
+                             comp_frame_clip=COMP_FRAME_CLIP, recenter=recenter,
+                             fixed_aperture=fixed_aperture)
 
         # Reference image: the sharpest frame
-        print('  Choosing the reference image (sharpest frame):')
+        detail('  Choosing the reference image (sharpest frame):')
         ref, ref_fwhm = pick_reference(fs, pipe, target_ra, target_dec)
         if ref is None:
             print(f'  No usable reference image for {night} (no frame with a WCS and the star on it); skipping')
             continue
         print(f'  Reference image: {os.path.basename(ref)} (FWHM {ref_fwhm:.2f} px)')
+        if position is not None:       # it's on the image: next time the name is enough
+            import mirror_fallback
+            mirror_fallback.remember(lookup, target_ra, target_dec, source='your --coords')
 
         # Comparison-star candidates (createconfig's ranking), then the ones to use
         import io
@@ -439,27 +528,33 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             candidates = cc.find_comparison_stars(target_ra, target_dec, src, ref, max(N_CANDIDATES, n_comp + 5) + 10,
                                                   EDGE_BUFFER, MIN_SEP_TARGET, COMP_AP_R, SAT_LIMIT,
                                                   n_use=n_comp)
-        print('  ' + buf.getvalue().split('\nTop')[0].strip().replace('\n', '\n  '))
+        for line in buf.getvalue().split('\nTop')[0].strip().split('\n'):
+            # catalogue-server trouble, and no colour match for the comparison stars, are worth seeing
+            (print if '[mirror_fallback]' in line or 'by S/N only' in line else detail)('  ' + line)
         # never pick a star that would trip the saturation check on any frame of the night
         # every frame of the night, whatever --filters says, so star numbers don't change
         # between a --check run and a later --use/--exclude run with other filters
         night_paths = [f['path'] for f in fs]
         candidates, removed = drop_saturating(candidates, ref, night_paths, pipe)
         for c, h, peak in removed:
-            print(f"  Not using the star at ({c['x']:.0f}, {c['y']:.0f}), G={c['gmag']:.2f}: it would trip the "
-                  f"saturation check on {h} of {len(night_paths)} frames "
-                  + (f"(up to {peak:.0f} ADU within {SAT_CHECK_RADIUS} px)" if np.isfinite(peak)
-                     else "(blank pixels at the star)"))
+            detail(f"  Not using the star at ({c['x']:.0f}, {c['y']:.0f}), G={c['gmag']:.2f}: it would trip the "
+                   f"saturation check on {h} of {len(night_paths)} frames "
+                   + (f"(up to {peak:.0f} ADU within {SAT_CHECK_RADIUS} px)" if np.isfinite(peak)
+                      else "(blank pixels at the star)"))
         candidates = candidates[:max(N_CANDIDATES, n_comp + 5)]
         if len(candidates) == 0:
             print('  No comparison stars found; skipping this night')
             continue
         used = choose_comparison_stars(candidates, use=use, exclude=exclude, n_comp=n_comp)
         how = f'use={list(use)}' if use else (f'exclude={list(exclude)}' if exclude else 'best by S/N')
-        print(f'  Comparison-star candidates ({how}; * = in use):')
+        # the table is what --check is for; otherwise one line
+        show = print if check_only else detail
+        if not (check_only or verbose):
+            print(f"  Comparison stars in use: {', '.join(str(k) for k in used)} ({how}; numbers as in the check plot)")
+        show(f'  Comparison-star candidates ({how}; * = in use):')
         for k, c in enumerate(candidates):
-            print(f"    [{k:2d}] ({c['x']:7.1f}, {c['y']:7.1f})  G={c['gmag']:5.2f}  "
-                  f"BP-RP={c.get('bp_rp', float('nan')):5.2f}  SNR={c['snr']:7.1f}{'  *' if k in used else ''}")
+            show(f"    [{k:2d}] ({c['x']:7.1f}, {c['y']:7.1f})  G={c['gmag']:5.2f}  "
+                 f"BP-RP={c.get('bp_rp', float('nan')):5.2f}  SNR={c['snr']:7.1f}{'  *' if k in used else ''}")
         with open(os.path.join(outdir, f'{title}_comparison_candidates.csv'), 'w') as fh:
             fh.write('number,x,y,Gmag,bp_rp,snr,peak,used\n')
             for k, c in enumerate(candidates):
@@ -471,13 +566,23 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         config_data = cfg.load_config(config_path, night)
         pipe.star_list_pix = config_data['STAR_COORDS']
         pipe.ref_image = ref
+        pipe.target_radec = (target_ra, target_dec)   # already looked up: no more SIMBAD queries
 
-        # Check plot of the reference image (saved, so you can confirm the stars)
+        # Check plot of the reference image (saved, so you can confirm the stars).
+        # Known variables: VSX within 20' of the target, the same lookup the comparison-star
+        # step uses; if it fails, say so rather than silently marking none.
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+        t_ra, t_dec = target_ra, target_dec
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                t_ra, t_dec, _, _, vsx_table = chk.get_target_coordinates(lookup, ref)
-        except Exception:      # e.g. no known variables in the field
-            t_ra, t_dec, vsx_table = target_ra, target_dec, []
+            res = cc.Vizier.query_region(SkyCoord(t_ra, t_dec, unit='deg'), radius=20 * u.arcmin,
+                                         catalog='B/vsx')
+            vsx_table = res[0] if res else []
+            detail(f'  Check plot: {len(vsx_table)} known variable(s) from VSX marked in magenta')
+        except Exception as e:
+            vsx_table = []
+            print(f'  Check plot: could not get the known variables from VSX ({type(e).__name__}: {e}); '
+                  f'none marked')
         with plots.capture(os.path.join(outdir, f'{title}_reference_check.png')):
             plot_check(ref, star, t_ra, t_dec, candidates, used, vsx_table, title)
         if check_only:
@@ -505,24 +610,35 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             allf['exptime'] = allf['file'].map(exptimes)
             tr, _, _ = cp.cloud_numbers(allf, exptime=None if allf['exptime'].isna().any() else allf['exptime'])
             keep = (tr >= trans) if trans is not None else pd.Series(True, index=allf.index)
+            # Sudden jumps in the FWHM (this filter's frames, in time order)
+            info = pipe._frame_table(title)
+            fwhm = np.array([info.get(os.path.basename(f), {}).get('AP_FWHM', np.nan) for f in allf['file']], dtype=float)
+            jumped, usual = np.zeros(len(allf), bool), np.full(len(allf), np.nan)
+            if seeing:
+                order = np.argsort(allf['Julian_Date'].to_numpy())
+                jumped[order], usual[order] = seeing_jumps(fwhm[order], seeing)
+            n_clear = int(keep.sum())            # for the Transparency line: the cloud cut on its own
+            keep = keep & ~jumped
             # Labels for the kept frames: from the cut (or 0) up to 80%, and 80-90%
             lo_lab, hi_lab = TRANS_LABELS
             floor = f'{trans:.0%}' if trans is not None else ''
             names = {lo_lab: f'{floor}-{lo_lab:.0%}' if floor else f'<{lo_lab:.0%}',
                      hi_lab: f'{lo_lab:.0%}-{hi_lab:.0%}'}
-            def label(t, kept):
+            def label(t, kept, jump):
+                if jump:
+                    return f'dropped (FWHM jumped >{seeing:g}x)'
                 if not kept:
                     return f'dropped (<{trans:.0%})'
                 for lev in (lo_lab, hi_lab):
                     if t < lev:
                         return names[lev]
                 return ''
-            cloud = pd.Series([label(t, k) for t, k in zip(tr, keep)], index=allf.index)
+            cloud = pd.Series([label(t, k, j) for t, k, j in zip(tr, keep, jumped)], index=allf.index)
             pd.DataFrame({'file': allf['file'], 'Julian_Date': allf['Julian_Date'], 'exptime': allf['exptime'],
-                          'transparency': tr.round(4), 'cloud': cloud, 'used': keep.astype(int)}).to_csv(
+                          'transparency': tr.round(4), 'fwhm': fwhm, 'cloud': cloud, 'used': keep.astype(int)}).to_csv(
                 os.path.join(outdir, f'{title}_transparency_{b}.csv'), index=False)
 
-            # Cloud plot (every frame): grey = dropped, orange = up to 80%, yellow = 80-90%
+            # Cloud plot (every frame but the FWHM jumps): grey = dropped, orange = up to 80%, yellow = 80-90%
             bands_ = [(trans, '0.6', 'dropped')] if trans is not None else []
             bands_ += [(lev, col, names[lev]) for lev, col in ((lo_lab, '#f4b183'), (hi_lab, '#fde3a7'))
                        if trans is None or lev > trans]
@@ -531,9 +647,12 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             import tempfile, shutil
             tmpd = tempfile.mkdtemp()
             all_csv = os.path.join(tmpd, os.path.basename(results_csv))
-            allf.to_csv(all_csv, index=False)
+            allf[~jumped].to_csv(all_csv, index=False)      # a FWHM jump can be 10x off and squash the plot
             try:
-                png = cp.cloud_plot(all_csv, out=outdir, show=False, bands=bands_)
+                said = io.StringIO()      # cloudphot's own summary repeats the Transparency line below
+                with contextlib.redirect_stdout(said):
+                    png = cp.cloud_plot(all_csv, out=outdir, show=False, bands=bands_)
+                detail('  ' + said.getvalue().strip().replace('\n', '\n  '))
                 os.replace(png, os.path.join(outdir, f'{title}_cloud_{b}.png'))
             except Exception as e:
                 print(f'  (cloud plot not made: {e})')
@@ -544,7 +663,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             if trans is None:
                 how = 'kept every frame' + (' (--plainsum)' if combine == 'sum' and trans_default else '')
             else:
-                how = (f'dropped {n_all - n_keep} of {n_all} below {trans:.0%}'
+                how = (f'dropped {n_all - n_clear} of {n_all} below {trans:.0%}'
                        + (' (default)' if trans_default else '') + f', lowest {tr.min():.0%}')
             counts = [(names[lev], int((cloud == names[lev]).sum())) for lev in (lo_lab, hi_lab)
                       if trans is None or lev > trans]
@@ -556,6 +675,13 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                       + f' --trans {int(round(100 * hi_lab))} would drop them)')
             else:
                 print(f'  Transparency: {how}. All {n_keep} kept frames at {hi_lab:.0%} or better')
+            if jumped.any():
+                print(f'  Seeing: dropped {int(jumped.sum())} of {n_all} where the FWHM jumped to over {seeing:g}x the '
+                      f'median of the {SEEING_FRAMES} frames before (--seeing 0 keeps them):')
+                for k in np.flatnonzero(jumped)[:10]:
+                    print(f"    {os.path.basename(allf['file'][k])}: FWHM {fwhm[k]:.1f} px, usually {usual[k]:.1f}")
+                if jumped.sum() > 10:
+                    print(f'    ... and {int(jumped.sum()) - 10} more (listed in {title}_transparency_{b}.csv)')
             if n_keep < 3:
                 print(f'  Fewer than 3 clear frames in {b}; skipping this filter')
                 continue
@@ -563,7 +689,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                 if n_keep < n_all:
                     clear = set(allf.loc[keep, 'file'])
                     pipe._images_by_filter[b] = [f for f in images[b] if f in clear]
-                    print(f'  Redoing the photometry on the {n_keep} frames kept')
+                    detail(f'  Redoing the photometry on the {n_keep} frames kept')
                 with plots.capture(None):
                     pipe.perform_var_fwhm_phot(b, save_ref_star_coords=False, display_apertures=False,
                                                save=True, plot=show_plots, errorshow=True, title=title)
@@ -576,6 +702,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             used_bands.append(b)
             pipe.calc_ap_ratio(b, large_fwhm=LARGE_FWHM, mean=True, median=False, title=title)
             pipe.find_mags(b, save=True, save_ref_star_coords=False, display_apertures=False, title=title)
+            _print_result(os.path.join(outdir, f'{title}Results_Cal_{b}.csv'), b)
 
         # Light curves (plot_relative saves its own PNG)
         with plots.capture(None):
@@ -593,7 +720,49 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         done.append({'title': title, 'out': outdir, 'config': config_path, 'reference': ref,
                      'candidates': candidates, 'used': used, 'trans': trans})
         print(f'\n  Done: results in {outdir}')
+        if quietlog.path():
+            print(f'  Full log: {os.path.basename(quietlog.path())}')
     return done
+
+
+def seeing_jumps(fwhm, factor=SEEING_JUMP, n=SEEING_FRAMES):
+    """Which frames (in time order) have a FWHM more than factor x the median of the n frames
+    before them: a sudden bad frame (a telescope jump, a gust, lost guiding), where the
+    centroids and the big aperture can land on other stars. Seeing that worsens slowly, or
+    steps up and stays there, soon becomes the new normal and is kept. The first frames, with
+    fewer than 3 before them, are compared with the n frames after them instead.
+    Returns (True where the frame jumped, the median each was compared with)."""
+    f = np.asarray(fwhm, dtype=float)
+    usual = np.full(len(f), np.nan)
+    for k in range(len(f)):
+        near = f[max(0, k - n):k]
+        if np.isfinite(near).sum() < 3:
+            near = f[k + 1:k + 1 + n]
+        if np.isfinite(near).sum() >= 3:
+            usual[k] = np.nanmedian(near)
+    with np.errstate(invalid='ignore'):
+        return f > factor * usual, usual
+
+
+def _print_result(cal_csv, band):
+    """One line on how well the target was detected in this filter, and a warning if
+    images have no zero point."""
+    cal = pd.read_csv(cal_csv)
+    n = len(cal)
+    if not n:
+        return
+    snr = cal['target_flux'] / cal['target_error']
+    line = f"  Target in {band}: above 3 sigma on {int((snr >= 3).sum())} of {n} frames"
+    negative = int((cal['target_flux'] < 0).sum())
+    if negative:
+        line += f', negative flux on {negative} (kept)'
+    if 'target_mag' in cal and cal['target_mag'].notna().any():
+        line += f"; median magnitude of those above 3 sigma {cal['target_mag'].median():.2f}"
+    print(line)
+    no_zp = int(cal['star_1_mag'].isna().sum()) if 'star_1_mag' in cal else n
+    if no_zp:
+        print(f'  WARNING: {no_zp} of {n} frames have no zero point (ZMAG), so no calibrated magnitudes: '
+              f'run calczp --rewrite on them')
 
 
 def _make_auto_pipeline():
@@ -628,6 +797,8 @@ def main(argv=None):
     p.add_argument('star', nargs='?', help='star name, e.g. "PT Per" (asked for if not given); '
                                            'used to find the images by file name')
     p.add_argument('--simbad', help="the star's name in SIMBAD, if the file names use a shorter one")
+    p.add_argument('--coords', help='the star\'s RA and Dec, instead of looking it up by name, e.g. '
+                                    '"02:42:51.2 +56:41:31" or "40.7133 56.6920" (the name still finds the files). Remembered: later runs need only the name')
     p.add_argument('--filters', help='comma-separated, e.g. g,r (default: all found)')
     p.add_argument('--date', help='only this night, YYYY-MM-DD (UT date of its first frame)')
     p.add_argument('--out', help='output folder (default: <folder>/photstars_<star>_<date>/)')
@@ -640,26 +811,45 @@ def main(argv=None):
     p.add_argument('--trans', type=float, help='keep only frames with at least this transparency, '
                                                'e.g. 90 (percent); default: drop below 50%% and label '
                                                '50-80%% and 80-90%%; 0 = keep every frame')
+    p.add_argument('--seeing', type=float, metavar='X',
+                   help=f'drop a frame if its FWHM suddenly jumps to more than X times the median of the '
+                        f'{SEEING_FRAMES} frames before it (default {SEEING_JUMP:g}; 0 = keep them)')
+    p.add_argument('--no-recenter', action='store_true',
+                   help="don't centroid the stars: measure exactly at each frame's WCS position "
+                        "(forced photometry; needs a good WCS)")
+    p.add_argument('--aperture', type=int, metavar='PIX',
+                   help="fixed aperture radius in whole pixels, the same on every frame, e.g. 8 "
+                        "(default: follows each frame's FWHM); results go to a folder ending in _ap8")
+    p.add_argument('-v', '--verbose', action='store_true',
+                   help='print every step (default: results and warnings; everything is in <title>_log.txt '
+                        'in the results folder either way)')
     p.add_argument('--plainsum', action='store_true',
                    help='combine the comparison stars by a plain sum (the old way) instead of the '
                         'robust version that drops misbehaving stars')
     a = p.parse_args(argv)
-    star = a.star or input('Star (as SIMBAD knows it): ').strip()
+    coords = a.coords
+    if a.star:
+        star = a.star
+    else:
+        star = input('Star name: ').strip()
+        if coords is None:
+            coords = input('RA Dec (press Enter to look it up in SIMBAD): ').strip() or None
     filters = [f.strip() for f in a.filters.split(',')] if a.filters else None
     nums = lambda t: [int(x) for x in t.split(',') if x.strip()] if t else None
     try:
         done = run_photstars(a.folder, star, filters=filters, date=a.date, out=a.out,
                              period=a.period, phase_zero=a.phase_zero, use=nums(a.use),
-                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans, n_comp=a.ncomp,
+                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans, seeing=a.seeing, n_comp=a.ncomp,
                              show_plots=False, combine='sum' if a.plainsum else COMBINE,
-                             simbad=a.simbad)
+                             recenter=not a.no_recenter, fixed_aperture=a.aperture, verbose=a.verbose,
+                             simbad=a.simbad, coords=coords)
     except (ValueError, FileNotFoundError) as e:
         print(f'photstars: {e}')
         return 1
     if not done:
         print('Nothing was done.')
         return 1
-    for d in done:
+    for d in done if a.check else []:      # otherwise already said (Done: results in ...)
         print(f"{d['title']}: {d['out']}")
     return 0
 

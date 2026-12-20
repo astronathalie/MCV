@@ -1,3 +1,4 @@
+from quietlog import detail
 import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
@@ -26,10 +27,12 @@ def _pm(result, key):
 
 
 def find_target(TARGET, obstime=None):
-    """SIMBAD position of TARGET, moved by its proper motion to obstime (the date of the
+    """Position of TARGET (SIMBAD, else other catalogues: mirror_fallback.simbad_object), moved by its proper motion to obstime (the date of the
     observations: a Time or anything Time() reads, e.g. '2026-11-29'; default: now)."""
-    Simbad.add_votable_fields('pmra', 'pmdec')
-    result = Simbad.query_object(TARGET)
+    result = mirror_fallback.simbad_object(TARGET)
+    if result is None:
+        raise ValueError(f"couldn't find '{TARGET}' by name (tried SIMBAD, Gaia alerts, VSX, the CV catalogue "
+                         f"and Sesame); give its position once with --coords and it's remembered")
     src = SkyCoord(
         ra=result['ra'][0], dec=result['dec'][0],
         unit=(u.deg, u.deg),
@@ -234,6 +237,6 @@ def write_config(comp_stars, TARGET, PERIOD, IS_PHASE, PHASE_ZERO, REF_IMAGE_NAM
     with open(config_path, 'w') as configfile:
         config.write(configfile)
 
-    print(f"\nConfig saved to {config_path}")
+    detail(f"\nConfig saved to {config_path}")
 
     return config_path

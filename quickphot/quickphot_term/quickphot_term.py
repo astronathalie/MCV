@@ -39,6 +39,8 @@ warnings.filterwarnings('ignore')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+import quietlog   # noqa: E402
+
 # ---- Settings (same as quickphot_preceptors.ipynb) ----
 DEFAULT_STARS = ['EQ Cet', 'FL Cet', 'EU UMa', 'AR UMa', '1RXS_J0528+28', 'ST LMi', 'YY Sex',
                  'V379 Vir', 'AP CrB', 'GG Leo', 'AN UMa', 'V519 Ser', 'QQ Vul']
@@ -51,7 +53,7 @@ AN_I = 15            # sky annulus at least AN_I-AN_O px (inner edge also at lea
 AN_O = 25
 ZMAG_KEY = 'ZMAG'
 ZMAGERR_KEY = 'ZMAGERR'
-GENERIC_ZP = {'g': 22.5, 'r': 22.3, 'i': 21.9}   # used only when a header has no ZMAG
+GENERIC_ZP = {'g': 22.9, 'r': 22.3, 'i': 21.3}   # used only when a header has no ZMAG
 GENERIC_ZP_ERR = 0.3
 IMAGE_ENDINGS = ('.fts.fz', '.fits.fz', '.fit.fz', '.fts', '.fits', '.fit')
 
@@ -112,12 +114,17 @@ def main():
                                                  'write "Gaia23erf=AT 2023xyz" to show and find files by '
                                                  'the first name but look up the second in SIMBAD')
     parser.add_argument('--out', default='.', help='folder for the results CSV (default: this folder)')
+    parser.add_argument('-v', '--verbose', action='store_true',
+                        help='print every step (default: results and warnings; everything is in '
+                             'quickphot_<date>_log.txt next to the results either way)')
     args = parser.parse_args()
 
     folder = os.getcwd()
     print(f'quickphot in {folder}')
     date = ask_date(args.date)
     stars = ask_stars(args.stars)
+    quietlog.start('quickphot', args.verbose, f'quickphot {date} "{", ".join(a if a == b else a + "=" + b for a, b in stars)}"'
+                   + f' --out {args.out}   (in {folder})')
 
     images = find_images(folder, date)
     sources, missing, simbad_names = [], [], {}
@@ -137,6 +144,8 @@ def main():
         print(f'Nothing to do: no images of these stars with {date} in the file name here.')
         return 1
 
+    out_dir = os.path.abspath(os.path.expanduser(args.out))
+    quietlog.log_to(os.path.join(out_dir, f'quickphot_{date}_log.txt'))
     print('\nDoing the photometry...')
     from photplotlib import PhotometryPipeline   # imported here so the questions come up quickly
     pipe = PhotometryPipeline(aperture_radius=AP_R, annulus_inner=AN_I, annulus_outer=AN_O,
@@ -156,6 +165,8 @@ def main():
     if 'zp_source' in results and (results['zp_source'] == 'generic').any():
         print('\n(zp_source = generic: no ZMAG in the header, rough zero point, good to ~0.3 mag)')
     print(f'\n{len(results)} row(s) in {out_csv}')
+    if quietlog.path():
+        print(f'Full log: {os.path.basename(quietlog.path())}')
     return 0
 
 

@@ -81,7 +81,7 @@
 
 <h2>What PhotStars does</h2>
 <p>PhotStars is a differential photometry pipeline for MACRO's 0.5 m RLMT; it works with any calibrated, plate-solved images. In each frame it measures the target and several comparison stars. It gives two light curves. Relative flux is the target divided by the comparison stars, which removes thin cloud and airmass changes. Calibrated magnitudes are measured frame by frame: each image's zero point is fit against SDSS or Pan-STARRS stars in that image, and an aperture correction, measured on the comparison stars, adds back the light outside the measuring aperture.</p>
-<p>Comparison stars come from Gaia. Apertures scale with each frame's seeing. Misbehaving comparison stars, and frames below 50% transparency, are dropped.</p>
+<p>Comparison stars come from Gaia. Apertures scale with each frame's seeing, unless you set a fixed one with <code>--aperture</code>. Misbehaving comparison stars, and frames below 50% transparency, are dropped.</p>
 
 <h2>Image requirements</h2>
 <ul>
@@ -169,6 +169,7 @@ calczp /path/to/images --rewrite --PS1</code></pre>
     <tr><td><code>--trans 90</code></td><td>Keep frames at ≥90% transparency. Default: drop &lt;50%, label 50–80% and 80–90%. <code>0</code> keeps all</td></tr>
     <tr><td><code>--plainsum</code></td><td>Old method: plain sum, old error bars, all frames kept</td></tr>
     <tr><td><code>--simbad "Full Name"</code></td><td>SIMBAD name, when file names use a shorter one</td></tr>
+    <tr><td><code>--aperture 8</code></td><td>Fixed aperture: this radius (whole pixels) on every frame. Output folder ends in <code>_ap8</code>. Notebook: <code>fixed_aperture=8</code></td></tr>
     <tr><td><code>--period P --phase-zero JD</code></td><td>Phase-fold (period in days)</td></tr>
     <tr><td><code>--out DIR</code></td><td>Output folder</td></tr>
   </tbody>
@@ -177,13 +178,13 @@ calczp /path/to/images --rewrite --PS1</code></pre>
 <p>Output goes to <code>photstars_&lt;star&gt;_&lt;date&gt;/</code> in the image folder:</p>
 <ul>
   <li><code>&lt;title&gt;Results_&lt;filter&gt;.csv</code>: relative flux per frame, with <code>transparency</code>, <code>cloud</code>, <code>comps_used</code> and <code>excess_scatter</code> columns</li>
-  <li><code>&lt;title&gt;Results_Cal_&lt;filter&gt;.csv</code>: calibrated magnitudes</li>
+  <li><code>&lt;title&gt;Results_Cal_&lt;filter&gt;.csv</code>: calibrated magnitudes. Where the target is below 3σ, <code>target_mag</code> is blank and <code>target_mag_limit</code> gives the 3σ upper limit. The plot shows these frames as open triangles at that limit, with an arrow below; paler means below 1σ.</li>
   <li><code>&lt;title&gt;FrameInfo.csv</code>: apertures, FWHM and aperture correction per frame. The images themselves are never modified.</li>
   <li>Light-curve plots, the check plot, and <code>&lt;title&gt;_cloud_&lt;filter&gt;.png</code></li>
 </ul>
 
 <h2><code>quickphot</code>: one magnitude per image</h2>
-<p>No comparison stars. Uses each image's <code>ZMAG</code>, or a generic g 22.5, r 22.3, i 21.9 (±0.3 mag) if there is none. Run it in the image folder:</p>
+<p>No comparison stars. Uses each image's <code>ZMAG</code>, or a generic g 22.9, r 22.3, i 21.3 (±0.3 mag) if there is none. Run it in the image folder:</p>
 <pre><code>quickphot                                   # prompts for the date and stars
 quickphot 2026-10-03 "EQ Cet, AR UMa"
 quickphot 2026-10-03 "EQ Cet, AR UMa" --out ~/results
@@ -211,6 +212,7 @@ cloudphot *Results_g.csv --threshold 0.8 --out ~/plots --show</code></pre>
   <li><strong>Observations:</strong> one row per target, night and filter, with blank columns for telescope, observer, plot link and notes</li>
   <li><strong>Light curves:</strong> one row per exposure</li>
 </ul>
+<p>A night run both with and without <code>--aperture</code> goes in twice if both output folders are under the folder you give. Upper limits show as blank magnitudes.</p>
 
 <h2>Catalog servers</h2>
 <p>SIMBAD and VizieR queries try CDS, then Harvard, then South Africa. After a failure, the rest of the session uses the server that worked. To start at a particular server:</p>

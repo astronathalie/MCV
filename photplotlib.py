@@ -20,6 +20,7 @@ from astropy.time import Time
 from photutils.profiles import RadialProfile
 import subprocess
 import warnings
+from quietlog import detail, once  # detail: log only (screen with --verbose); once: repeats go to the log
 import mirror_fallback  # noqa: F401  (SIMBAD/VizieR: CDS, then Harvard, then South Africa)
 from astroquery.vizier import Vizier
 warnings.filterwarnings('ignore')
@@ -71,7 +72,9 @@ class PhotometryPipeline:
                  comp_combine: str = 'robust',
                  comp_rms_cut: float = 3.0,
                  comp_frame_clip: float = 5.0,
-                 comp_var_limit: float = 0.01):
+                 comp_var_limit: float = 0.01,
+                 recenter: bool = True,
+                 fixed_aperture: int = None):
         self.file_dir = file_dir
         self.star_list_pix = star_list_pix
         self.ref_image = ref_image
@@ -79,6 +82,11 @@ class PhotometryPipeline:
         self.ap_radius = aperture_radius     # fixed aperture (perform_phot; fallback if the FWHM can't be measured)
         self.ap_fwhm = aperture_fwhm         # perform_var_fwhm_phot: aperture = aperture_fwhm x FWHM ...
         self.ap_min = aperture_min           # ... but at least aperture_min px
+        if fixed_aperture is not None and (fixed_aperture != int(fixed_aperture) or fixed_aperture < 1):
+            raise ValueError(f'The fixed aperture radius must be a whole number of pixels, 1 or more '
+                             f'(got {fixed_aperture})')
+        self.fixed_aperture = fixed_aperture  # perform_var_fwhm_phot: this radius (px) on every frame,
+                                              # instead of following the FWHM (None: follow the FWHM)
         self.an_inner = annulus_inner
         self.an_outer = annulus_outer
         self.a = afactor
@@ -99,6 +107,8 @@ class PhotometryPipeline:
         self.comp_combine = comp_combine
         self.comp_rms_cut = comp_rms_cut
         self.comp_frame_clip = comp_frame_clip
+        self.recenter = recenter               # False: measure each star exactly where its frame's WCS
+                                               # puts it (forced photometry), no centroiding
         self.comp_var_limit = comp_var_limit   # slow variation (time-binned rms, fraction) above which a
                                                # star is dropped (if it's an outlier) or warned about
         '''The above parameters are default values and can be changed if needed
@@ -131,8 +141,8 @@ class PhotometryPipeline:
         if self._cache_dir is None:
             self._cache_dir = tempfile.mkdtemp(prefix='photstars_cache_')
             weakref.finalize(self, shutil.rmtree, self._cache_dir, ignore_errors=True)
-            print(f'Keeping decompressed copies of .fz images in {self._cache_dir} '
-                  f'(deleted when this pipeline is deleted, or call pipe.clear_cache())')
+            detail(f'Keeping decompressed copies of .fz images in {self._cache_dir} '
+                   f'(deleted when this pipeline is deleted, or call pipe.clear_cache())')
         path = os.path.join(self._cache_dir, f'{len(self._cache):06d}.npy')
         np.save(path, data)
         self._cache[key] = path
@@ -245,9 +255,18 @@ class PhotometryPipeline:
         return {jd: out[float(got[np.argmin(np.abs(got - jd))])] for jd in jds}
 
     def _target_radec(self, target_name):
-        """Target RA, Dec (deg) from SIMBAD, moved to today with its proper motion."""
-        Simbad.add_votable_fields('pmra', 'pmdec')
-        result = Simbad.query_object(target_name)
+        """Target RA, Dec (deg). If self.target_radec is set (photstars_auto sets it to the
+        position it already looked up), that; otherwise SIMBAD, moved to today with its
+        proper motion, asked once per target and remembered for the rest of the run."""
+        preset = getattr(self, 'target_radec', None)
+        if preset is not None:
+            return preset
+        cache = self.__dict__.setdefault('_target_cache', {})
+        if target_name in cache:
+            return cache[target_name]
+        result = mirror_fallback.simbad_object(target_name)
+        if result is None:
+            raise ValueError(f"couldn't find '{target_name}' by name (SIMBAD and other catalogues)")
         target = SkyCoord(
             ra=result['ra'][0],
             dec=result['dec'][0],
@@ -260,8 +279,9 @@ class PhotometryPipeline:
         target = target.apply_space_motion(new_obstime=Time(datetime.now().isoformat()))
         ra = target.ra.deg
         dec = target.dec.deg
-        print('Target RA:', ra)
-        print('Target Dec:', dec)
+        detail('Target RA:', ra)
+        detail('Target Dec:', dec)
+        cache[target_name] = (ra, dec)
         return ra, dec
 
     def _var_fwhm_apertures(self, im, xy, data, title):
@@ -269,6 +289,8 @@ class PhotometryPipeline:
           aperture = aperture_fwhm x FWHM, but at least aperture_min px
           annulus  = at least annulus_inner-annulus_outer px, inner edge at least 3 x FWHM
         If the FWHM can't be measured, the fixed aperture_radius is used.
+        With fixed_aperture set, the aperture is that many px on every frame; the FWHM is
+        still measured, for the annulus and for calc_ap_ratio's larger aperture.
         Rounded to whole pixels and recorded (with the FWHM) in the frame table
         (<title>FrameInfo.csv); the image itself is not touched."""
         fwhm = self.find_fwhm(im, positions = xy, size = 30, data = data)
@@ -278,16 +300,20 @@ class PhotometryPipeline:
             aperture_radius = max(self.ap_min, self.ap_fwhm * medianfwhm)  # Radius of the aperture
             annulus_inner_radius = max(self.an_inner, (medianfwhm*3))      # Inner radius of the annulus
         else:
-            print(f"FWHM could not be measured on {im}; using the fixed aperture of {self.ap_radius} px")
+            once(f"FWHM could not be measured on {im}; using the fixed aperture of "
+                 f"{getattr(self, 'fixed_aperture', None) or self.ap_radius} px")
             aperture_radius = self.ap_radius
             annulus_inner_radius = self.an_inner
+        if getattr(self, 'fixed_aperture', None) is not None:
+            aperture_radius = self.fixed_aperture
+            annulus_inner_radius = max(annulus_inner_radius, aperture_radius + 3)  # sky stays outside it
         annulus_outer_radius = max(self.an_outer, annulus_inner_radius+5)  # Outer radius of the annulus
         aperture_radius = int(round(aperture_radius))
         annulus_inner_radius = int(round(annulus_inner_radius))
         annulus_outer_radius = int(round(annulus_outer_radius))
 
         if aperture_radius > 20:
-            print(f"Warning: Aperture radius {aperture_radius} is larger than 20 pixels. Check the image {im}.")
+            once(f"Warning: Aperture radius {aperture_radius} is larger than 20 pixels. Check the image {im}.")
 
         # Record the aperture and annulus (and the FWHM they came from) in the frame table
         self._set_frame_info(title, im, AP_R=aperture_radius, AN_R1=annulus_inner_radius,
@@ -353,8 +379,9 @@ class PhotometryPipeline:
         return big_r, big_an_i, big_an_o
 
     def _measure_star(self, data, hdr, im, i, x, y, ap_r, an_i, an_o, sigclip, recenter_msg):
-        """Re-centroid one star and measure it. Returns (x, y, source_sum, error,
-        bkg_sum, saturated, negative); on a negative flux the measurements are None."""
+        """Re-centroid one star (unless self.recenter is False) and measure it. Returns
+        (x, y, source_sum, error, bkg_sum, saturated, negative); on a negative flux (comparison
+        stars only; a negative target is measured like any other) the measurements are None."""
         ap = CircularAperture((x, y), r=ap_r)
         an = CircularAnnulus((x, y), r_in=an_i, r_out=an_o)
         # Begin Saturation Check
@@ -364,18 +391,20 @@ class PhotometryPipeline:
         # Check for saturation
         saturated = False
         if np.any(ap_pixels > 60000):
-            print(f"Saturated pixel found in {im}!")
+            detail(f"Saturated pixel found in {im}!")
             saturated = True
         bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
         ap_stats = ApertureStats(data, ap)
 
         # Recentroid the aperture
         if bkg_stats.median > ap_stats.mean:
-            print(recenter_msg)
+            detail(recenter_msg)
             an = CircularAnnulus((x, y), r_in=an_i + 10, r_out=an_o + 10)
             bkg_stats = ApertureStats(data, an, sigma_clip=sigclip)
         x0, y0 = x, y
         try:
+            if not getattr(self, 'recenter', True):
+                raise StopIteration      # forced photometry: keep the WCS position
             # Background-subtract only a cutout around the star (it just has to hold the
             # 25x25 centroid box) instead of the whole frame; same centroid, much faster
             cx0 = max(int(round(float(x))) - 30, 0)
@@ -385,8 +414,10 @@ class PhotometryPipeline:
             x, y = float(np.ravel(xc)[0]) + cx0, float(np.ravel(yc)[0]) + cy0
             if np.isnan(x) or np.isnan(y):
                 raise ValueError
+        except StopIteration:
+            x, y = x0, y0
         except Exception:
-            print(f"  → centroid failed for star {i} on image {im}, trying again")
+            detail(f"  → centroid failed for star {i} on image {im}, trying again")
             x, y = x0, y0
             ap_stats = ApertureStats(data, ap, local_bkg=bkg_stats.median)
             x, y = ap_stats.centroid
@@ -410,12 +441,15 @@ class PhotometryPipeline:
         # Subtract the background from the aperture photometry
         source_sum = phot_table['aperture_sum'][0]*self.gain - bkg_sum*self.gain
 
-        # A negative flux means the frame can't be used
-        if source_sum < 0:
-            print(f"  star {i}, pos=({x:.1f},{y:.1f}), "
-                  f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
-                  f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
-                  f"gain={self.gain}")
+        # A negative comparison star means the frame can't be used. A negative target (star 0)
+        # is just noise around zero when it's faint: keep it, or the light curve is biased bright
+        if source_sum < 0 and i == 0:
+            detail(f"  target flux is negative on {os.path.basename(im)} ({source_sum:.0f}); frame kept")
+        elif source_sum < 0:
+            detail(f"  star {i}, pos=({x:.1f},{y:.1f}), "
+                   f"ap_sum={phot_table['aperture_sum'][0]:.1f}, "
+                   f"bkg_mean={bkg_mean:.1f}, bkg_sum={bkg_sum:.1f}, "
+                   f"gain={self.gain}")
             return x, y, None, None, None, saturated, True
 
         # Error calculation (Poisson noise + background noise + read noise)
@@ -468,14 +502,20 @@ class PhotometryPipeline:
         #calculate the error on the relative flux (plus the target's own extra scatter, the same
         # fraction as the comparison stars show beyond photon noise; 0 with the plain sum)
         results_df['excess_scatter'] = excess
-        results_df['target_relerror'] = (results_df['target_flux']/results_df['total_flux'])*(np.sqrt((results_df['target_error']/results_df['target_flux'])**2 + (total_flux_err/results_df['total_flux'])**2 + excess**2))
+        results_df['target_relerror'] = np.sqrt(
+            (results_df['target_error']/results_df['total_flux'])**2
+            + results_df['target_rel_flux']**2 * ((total_flux_err/results_df['total_flux'])**2 + excess**2))
 
         # Normalize the relative flux
         mean_rel_flux, _, _, = sigma_clipped_stats(results_df['target_rel_flux'], sigma=  2.0)
+        if mean_rel_flux <= 0 and verbose:
+            print('WARNING: the target averages zero or negative flux, so its normalized light curve '
+                  'means nothing; use target_rel_flux')
         results_df['norm_target_rel_flux'] = results_df['target_rel_flux']/mean_rel_flux
-        results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/mean_rel_flux
+        results_df['norm_target_rel_flux_error'] = results_df['target_relerror']/abs(mean_rel_flux)
         return results_df
 
+    MAG_MIN_SNR = 3.0            # find_mags: target below this S/N gets an upper limit, not a magnitude
     MIN_FRAMES_FOR_CHECKS = 10   # fewer frames than this: no scatter checks, photon-noise weights
 
     def _ensemble(self, df, comps, verbose=True):
@@ -742,10 +782,10 @@ class PhotometryPipeline:
                 target_name = hdr['BLKNAME']
             except KeyError:
                 target_name = hdr['OBJECT']
-            print('Target Name:', target_name)
+            detail('Target Name:', target_name)
         else:
             target_name = self.target_name
-            print('Target Name:', target_name)
+            detail('Target Name:', target_name)
         # Convert the target coordinates to degrees
         if not non_sidereal:
             ra, dec = self._target_radec(target_name)
@@ -762,8 +802,8 @@ class PhotometryPipeline:
             jd = self._mid_time(hdr).jd  # true mid-exposure (pyscope DATE-OBS/JD = end of readout)
             if non_sidereal:
                 ra, dec = ephem[jd]
-                print('Target RA:', ra)
-                print('Target Dec:', dec)
+                detail('Target RA:', ra)
+                detail('Target Dec:', dec)
                 coords = [(ra, dec)] + comp_coords
             data = self._get_data(im)
             wcs = WCS(hdr)
@@ -773,7 +813,7 @@ class PhotometryPipeline:
                 star_list_saving = pd.DataFrame(coords, columns=['RA', 'Dec'])
                 name = (title if title is not None else str(target_name).replace(' ', '_')) + '_ref_star_coords.csv'
                 star_list_saving.to_csv(self.file_dir + '/' + name, index=False)
-                print('Saving reference star coordinates to', name)
+                detail('Saving reference star coordinates to', name)
             if HJD:
                 jd = self._bjd_tdb(hdr, SkyCoord(*coords[0], unit='deg'))  # HJD flag now returns BJD_TDB
             if mode == 'var_fwhm':
@@ -795,7 +835,7 @@ class PhotometryPipeline:
                 if not (x1 == x1 and y1 == y1):
                     raise ValueError("NaN pixel coordinates")
             except Exception:
-                print("WCS Failure; skipping file: ", im)
+                once("WCS Failure; skipping file: ", im)
                 skip_file=True
                 continue
 
@@ -833,19 +873,30 @@ class PhotometryPipeline:
                     except KeyError:
                     #    If the scale is not found (run calc_ap_ratio first), set it to 1
                         scale = 1.0
-                        print('Scale (aperture correction) not found, using default value of 1.0')
+                        once('Scale (aperture correction) not found, using default value of 1.0')
                     try:
                         zpmag = hdr['ZMAG']
                         zpmag_err = hdr['ZMAGERR']
-                        source_mag = -2.5 * np.log10(scale*source_sum / exptime)
+                        with np.errstate(invalid='ignore', divide='ignore'):   # target flux <= 0: no magnitude
+                            source_mag = -2.5 * np.log10(scale*source_sum / exptime)
+                            source_mag_err = 1.0857 * error / source_sum
                         source_mag_cor = source_mag + zpmag
-                        source_mag_err = 1.0857 * error / source_sum
                         source_mag_cor_err = np.sqrt(source_mag_err**2 + zpmag_err**2)
+                        if i == 0:
+                            # Target fainter than MAG_MIN_SNR sigma: a magnitude (and its error,
+                            # which goes as 1/flux) means nothing, so leave it blank and give
+                            # the upper limit, the magnitude of a MAG_MIN_SNR-sigma flux
+                            mag_limit = np.nan
+                            if source_sum < self.MAG_MIN_SNR * error:
+                                mag_limit = -2.5 * np.log10(scale*self.MAG_MIN_SNR*error / exptime) + zpmag
+                                source_mag_cor = source_mag_cor_err = np.nan
                         file_results[f'star_{i}_mag'] = source_mag_cor
                         file_results[f'star_{i}_mag_error'] = source_mag_cor_err
+                        if i == 0:
+                            file_results['star_0_mag_limit'] = mag_limit
                     except KeyError:
                         # If the zero point magnitude or zero point error is not found in the header, skip this file
-                        print('Zero point magnitude or error not found in header of ', im)
+                        detail('Zero point magnitude or error not found in header of ', im)
 
                 # Store the results with dynamic column names
                 file_results[f'star_{i}_x'] = x
@@ -868,10 +919,10 @@ class PhotometryPipeline:
                     annulus_aperture.plot(color='red', lw=1.5)
                 plt.show()
 
-            # Drop frames with a saturated star or a negative flux
+            # Drop frames with a saturated star or a negative comparison star
             if m['drop_bad_frames'] and skip_file:
-                print(f"Skipping {im} due to {self._skip_reason(saturated_stars, negative_star)}, "
-                      f"image should be inspected.")
+                once(f"Skipping {im} due to {self._skip_reason(saturated_stars, negative_star)}, "
+                     f"image should be inspected.")
                 continue
             all_results.append(file_results)
 
@@ -941,7 +992,7 @@ class PhotometryPipeline:
             ap_stats = ApertureStats(data, CircularAperture((x0, y0), r=10), sigma_clip=SigmaClip(sigma=3))
             x0, y0 = ap_stats.centroid
             if np.isnan(x0) or np.isnan(y0):
-                print(f"  FWHM centroid failed for star at {x0}, {y0} on image {image}, skipping")
+                detail(f"  FWHM centroid failed for star at {x0}, {y0} on image {image}, skipping")
                 continue
             x0,y0 = int(x0), int(y0)
             # stamp boundary check
@@ -1052,7 +1103,9 @@ class PhotometryPipeline:
         Find the apparent magnitudes of the stars in the image
         Can only be done after you have done the photometry and the aperture ratio has been calculated
         (uses SCALE from <title>FrameInfo.csv and ZMAG/ZMAGERR from the header;
-        saves <title>Results_Cal_<filt>.csv)
+        saves <title>Results_Cal_<filt>.csv).
+        Where the target is below MAG_MIN_SNR (3) sigma, target_mag and target_mag_error are
+        blank and target_mag_limit holds the 3-sigma upper limit (the target is fainter than that)
         '''
         return self._photometry(filt, 'mags', save=save, save_ref_star_coords=save_ref_star_coords,
                                 display_apertures=display_apertures, HJD=HJD,
@@ -1076,10 +1129,10 @@ class LightCurvePlotter:
         if phase == True:
             comp_stars = False
         if filt is None:
-            print('No filters provided. Using default filters: g, r, i')
+            detail('No filters provided. Using default filters: g, r, i')
             filt = ['g', 'r', 'i']
         else:
-            print('Using filters:', filt)
+            detail('Using filters:', filt)
 
         # Check if g is in the filters list
         try:
@@ -1107,10 +1160,10 @@ class LightCurvePlotter:
                 plt.plot(lc_g['Julian_Date'], lc_g['norm_target_rel_flux'], color='green')
                 plt.xlabel('Julian Date')
         except FileNotFoundError:
-            print('No g filter data found. Skipping g filter.')
+            detail('No g filter data found. Skipping g filter.')
         try:
             lc_r = pd.read_csv(file_dir + '/' + title + 'Results_r.csv')
-            print("Exact columns:", lc_r.columns.tolist())
+            detail("Exact columns:", lc_r.columns.tolist())
             if phase:
                 if phase_zero is None:
                     print("phase=True but period or phase_zero is None; skipping phase.")
@@ -1134,7 +1187,7 @@ class LightCurvePlotter:
                 plt.plot(lc_r['Julian_Date'], lc_r['norm_target_rel_flux'], color='red')
                 plt.xlabel('Julian Date')
         except FileNotFoundError:
-            print('No r filter data found. Skipping r filter.')
+            detail('No r filter data found. Skipping r filter.')
         try:
             lc_i = pd.read_csv(file_dir + '/' + title + 'Results_i.csv')
             if phase:
@@ -1160,7 +1213,7 @@ class LightCurvePlotter:
                 plt.plot(lc_i['Julian_Date'], lc_i['norm_target_rel_flux'], color='purple')
                 plt.xlabel('Julian Date')
         except FileNotFoundError:
-            print('No i filter data found. Skipping i filter.')
+            detail('No i filter data found. Skipping i filter.')
 
         # If comp_stars is True, plot the comparison stars (however many there are)
         comp_handles = {}
@@ -1178,7 +1231,7 @@ class LightCurvePlotter:
                                         alpha=0.2, color=comp_colour(i))
                         comp_handles.setdefault(i, h)
                 except FileNotFoundError:
-                    print(f'No {band} filter data found. Skipping {band} filter.')
+                    detail(f'No {band} filter data found. Skipping {band} filter.')
 
         plt.ylabel('Normalized Relative Flux')
         target_key = plt.legend()
@@ -1233,7 +1286,9 @@ class LightCurvePlotter:
     ):
         """
         Scatter‐plots the apparent magnitudes for all filters together,
-        optionally phase‐folded.
+        optionally phase‐folded. Where the target is below 3 sigma, an
+        open triangle is drawn at that frame's 3-sigma limit, with an arrow below
+        (the target is fainter than that); paler where it's below 1 sigma.
         """
         # Title default
         if title is None:
@@ -1251,10 +1306,11 @@ class LightCurvePlotter:
         xlabel = 'Phase' if phase else 'Julian Date'
 
         plt.figure(figsize=(8,5))
+        below = False          # any points below 3 sigma?
         for band in bands:
             csv_path = os.path.join(file_dir + '/' + title + f'Results_Cal_{band}.csv')
             if not os.path.exists(csv_path):
-                print(f'No {band} data at {csv_path}, skipping.')
+                detail(f'No {band} data at {csv_path}, skipping.')
                 continue
 
             df = pd.read_csv(csv_path)
@@ -1266,6 +1322,9 @@ class LightCurvePlotter:
             # build a small working copy
             df2 = df[['Julian_Date','target_mag','target_mag_error']].copy()
             df2 = df2.dropna(subset=['target_mag', 'target_mag_error'])
+            # non-detections: the rows with a 3-sigma limit (not in files from older versions)
+            lim = (df.dropna(subset=['target_mag_limit']) if 'target_mag_limit' in df.columns
+                   else df.iloc[:0])
 
             if phase:
                 df2['phase'] = ((df2['Julian_Date'] - phase_zero) / period) % 1
@@ -1286,12 +1345,31 @@ class LightCurvePlotter:
                         fmt='none',
                         ecolor=colors.get(band,'black'),
                         alpha=0.6)
+            # Below 3 sigma: an open triangle at that frame's 3-sigma limit, with an arrow below
+            # (the target is fainter than this); paler where the flux is below 1 sigma or negative
+            if len(lim):
+                below = True
+                xlim = ((lim['Julian_Date'] - phase_zero) / period) % 1 if phase else lim['Julian_Date']
+                ylim = lim['target_mag_limit']
+                faint = lim['target_flux'] < lim['target_error']
+                c = colors.get(band, 'black')
+                for sel, alpha, what in ((~faint, 0.8, 'below 3σ'), (faint, 0.35, 'below 1σ')):
+                    if sel.any():
+                        plt.scatter(xlim[sel], ylim[sel], marker='v', facecolors='none', edgecolors=c,
+                                    alpha=alpha, label=f'{band} {what} (at 3σ limit)')
+                    for x_, y_ in zip(xlim[sel], ylim[sel]):
+                        plt.annotate('', xy=(x_, y_ + 0.35), xytext=(x_, y_),
+                                     arrowprops=dict(arrowstyle='->', color=c, alpha=alpha, shrinkA=0, shrinkB=0))
+                plt.scatter(xlim, ylim + 0.4, alpha=0)      # keeps the arrows inside the axes
 
         plt.xlabel(xlabel)
         plt.ylabel('Apparent Magnitude')
         plt.gca().invert_yaxis()
         plt.title(title)
-        plt.legend(title="Filter")
+        if below:     # beside the plot, so it can't cover the points
+            plt.legend(title="Filter", loc='upper left', bbox_to_anchor=(1.01, 1), borderaxespad=0)
+        else:
+            plt.legend(title="Filter")
         plt.tight_layout()
         plt.show()
 
