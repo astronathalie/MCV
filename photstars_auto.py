@@ -31,7 +31,9 @@ dropped, and frames at 50-80% and 80-90% are kept but labelled: in the printed
 summary, in a 'cloud' column of the Results CSV, and shaded in the cloud plot,
 <title>_cloud_<filter>.png (its bottom panel is the target's light curve).
 Sudden bad seeing: a frame whose FWHM jumps to more than 3x the median of the 10 frames
-before it is dropped too (--seeing 2 is stricter; --seeing 0 turns it off).
+before it is dropped too (--seeing 2 is stricter; --seeing 0 turns it off). So is a frame
+whose stars don't fit one telescope shift (a star over 3 px off; e.g. half the image shifted
+by a bad readout): --layout 0 turns that off. It needs recentring (not with --no-recenter).
 --trans 80 / --trans 90 drops everything below that instead; --trans 0 keeps
 every frame; --plainsum (the old behaviour) also keeps every frame. Dropped frames
 are measured once, then the photometry is redone without them, so nothing
@@ -86,6 +88,8 @@ RECENTER = True        # centroid each star on each frame; False (--no-recenter)
 TRANS_FLOOR = 0.5      # default: drop frames below this transparency (not with --plainsum)
 SEEING_JUMP = 3.0      # default: drop a frame whose FWHM is more than this x the median of the frames
                        # before it (not with --plainsum); 0 = off
+LAYOUT_LIMIT = 3.0     # default: drop a frame where a comparison star sits this many px off the night's layout
+                       # after the best shift + rotation (half the image shifted, a bad read); 0 = off
 SEEING_FRAMES = 10     # how many frames before it
 TRANS_LABELS = (0.8, 0.9)  # default: label (keep) frames below these transparencies
 EDGE_BUFFER = 100
@@ -375,7 +379,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                   use=None, exclude=None, check_only=False, trans=None, n_comp=N_STARS,
                   show_plots=True, rdnoise=RDNOISE, gain=GAIN, aperture_radius=AP_R,
                   annulus_inner=AN_I, annulus_outer=AN_O, aperture_fwhm=AP_FWHM, aperture_min=AP_MIN,
-                  combine=COMBINE, recenter=RECENTER, fixed_aperture=None, seeing=None,
+                  combine=COMBINE, recenter=RECENTER, fixed_aperture=None, seeing=None, layout=None,
                   verbose=False):
     """
     folder:     folder with the images (subfolders are searched too)
@@ -401,6 +405,9 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                 None = keep every frame
     seeing:     drop frames whose FWHM suddenly jumps to more than this x the median of the 10
                 frames before them; default (None): 3 (SEEING_JUMP), or off with combine='sum'; 0 = off
+    layout:     drop frames where a star is more than this many px from where the night's layout puts
+                it (part of the image shifted); default (None): 3 (LAYOUT_LIMIT), or off with
+                combine='sum'; 0 = off. Needs recentring (does nothing with recenter=False)
     n_comp:     number of comparison stars (default 5; ignored when `use` lists them)
     show_plots: show figures (notebook); False = only save them (terminal)
     recenter:   True (default) centroids each star on each frame; False measures exactly at the
@@ -434,6 +441,8 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
     if seeing and seeing <= 1:
         raise ValueError(f'seeing must be more than 1 (a frame is dropped when its FWHM is over that many '
                          f'times the usual), or 0 for off (got {seeing:g})')
+    if layout is None:
+        layout = LAYOUT_LIMIT if combine != 'sum' else 0
     if trans is not None and trans <= 0:
         trans = None                      # --trans 0: keep every frame
     # A position given (no SIMBAD lookup)
@@ -617,14 +626,24 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             if seeing:
                 order = np.argsort(allf['Julian_Date'].to_numpy())
                 jumped[order], usual[order] = seeing_jumps(fwhm[order], seeing)
+            # Frames whose stars don't fit one shift + rotation (part of the image shifted)
+            misfit = np.full(len(allf), np.nan)
+            if layout and recenter:
+                # comparison stars only: a faint target's centroid wanders a pixel or two on noise
+                cols = [(f'star_{i}_x', f'star_{i}_y') for i in range(1, 100) if f'star_{i}_x' in allf]
+                misfit = layout_misfit(np.stack([allf[list(c)].to_numpy(float) for c in cols], axis=1))
+            with np.errstate(invalid='ignore'):
+                shifted = (misfit > layout) & ~jumped
             n_clear = int(keep.sum())            # for the Transparency line: the cloud cut on its own
-            keep = keep & ~jumped
+            keep = keep & ~jumped & ~shifted
             # Labels for the kept frames: from the cut (or 0) up to 80%, and 80-90%
             lo_lab, hi_lab = TRANS_LABELS
             floor = f'{trans:.0%}' if trans is not None else ''
             names = {lo_lab: f'{floor}-{lo_lab:.0%}' if floor else f'<{lo_lab:.0%}',
                      hi_lab: f'{lo_lab:.0%}-{hi_lab:.0%}'}
-            def label(t, kept, jump):
+            def label(t, kept, jump, shift=False):
+                if shift:
+                    return f'dropped (stars >{layout:g} px off the layout)'
                 if jump:
                     return f'dropped (FWHM jumped >{seeing:g}x)'
                 if not kept:
@@ -633,9 +652,9 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                     if t < lev:
                         return names[lev]
                 return ''
-            cloud = pd.Series([label(t, k, j) for t, k, j in zip(tr, keep, jumped)], index=allf.index)
+            cloud = pd.Series([label(t, k, j, h) for t, k, j, h in zip(tr, keep, jumped, shifted)], index=allf.index)
             pd.DataFrame({'file': allf['file'], 'Julian_Date': allf['Julian_Date'], 'exptime': allf['exptime'],
-                          'transparency': tr.round(4), 'fwhm': fwhm, 'cloud': cloud, 'used': keep.astype(int)}).to_csv(
+                          'transparency': tr.round(4), 'fwhm': fwhm, 'layout_px': np.round(misfit, 2), 'cloud': cloud, 'used': keep.astype(int)}).to_csv(
                 os.path.join(outdir, f'{title}_transparency_{b}.csv'), index=False)
 
             # Cloud plot (every frame but the FWHM jumps): grey = dropped, orange = up to 80%, yellow = 80-90%
@@ -647,7 +666,7 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
             import tempfile, shutil
             tmpd = tempfile.mkdtemp()
             all_csv = os.path.join(tmpd, os.path.basename(results_csv))
-            allf[~jumped].to_csv(all_csv, index=False)      # a FWHM jump can be 10x off and squash the plot
+            allf[~jumped & ~shifted].to_csv(all_csv, index=False)      # a FWHM jump can be 10x off and squash the plot
             try:
                 said = io.StringIO()      # cloudphot's own summary repeats the Transparency line below
                 with contextlib.redirect_stdout(said):
@@ -682,6 +701,12 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
                     print(f"    {os.path.basename(allf['file'][k])}: FWHM {fwhm[k]:.1f} px, usually {usual[k]:.1f}")
                 if jumped.sum() > 10:
                     print(f'    ... and {int(jumped.sum()) - 10} more (listed in {title}_transparency_{b}.csv)')
+            if shifted.any():
+                print(f'  Layout: dropped {int(shifted.sum())} of {n_all} where the stars don\'t fit one telescope '
+                      f'shift (part of the image shifted?; --layout 0 keeps them):')
+                for k in np.flatnonzero(shifted)[:10]:
+                    print(f"    {os.path.basename(allf['file'][k])}: a star {misfit[k]:.1f} px off "
+                          f"(usually {np.nanmedian(misfit):.2f})")
             if n_keep < 3:
                 print(f'  Fewer than 3 clear frames in {b}; skipping this filter')
                 continue
@@ -723,6 +748,27 @@ def run_photstars(folder, star, filters=None, date=None, out=None, period=None, 
         if quietlog.path():
             print(f'  Full log: {os.path.basename(quietlog.path())}')
     return done
+
+
+def layout_misfit(positions):
+    """positions: frames x stars x (x, y), as measured (after recentring). Each frame is fitted to
+    the night's median layout with a shift, rotation and scale (no shear: a telescope can't make
+    one), and the worst star's misfit (px) is returned per frame; NaN with fewer than 3 stars.
+    Normal frames fit to a few tenths of a pixel. A frame where part of the image is shifted
+    (a bad readout) or the stars were found in the wrong places doesn't fit."""
+    P = np.asarray(positions, dtype=float)
+    ref = np.nanmedian(P, axis=0)
+    out = np.full(len(P), np.nan)
+    for j, p in enumerate(P):
+        ok = np.isfinite(p).all(axis=1) & np.isfinite(ref).all(axis=1)
+        if ok.sum() < 3:
+            continue
+        za = ref[ok, 0] + 1j * ref[ok, 1]
+        zb = p[ok, 0] + 1j * p[ok, 1]
+        ma, mb = za.mean(), zb.mean()
+        c = np.vdot(za - ma, zb - mb) / np.vdot(za - ma, za - ma)   # rotation + scale
+        out[j] = np.abs(zb - (mb + c * (za - ma))).max()
+    return out
 
 
 def seeing_jumps(fwhm, factor=SEEING_JUMP, n=SEEING_FRAMES):
@@ -814,6 +860,10 @@ def main(argv=None):
     p.add_argument('--seeing', type=float, metavar='X',
                    help=f'drop a frame if its FWHM suddenly jumps to more than X times the median of the '
                         f'{SEEING_FRAMES} frames before it (default {SEEING_JUMP:g}; 0 = keep them)')
+    p.add_argument('--layout', type=float, metavar='PX',
+                   help=f'drop a frame if a star is more than PX pixels from where the night\'s layout puts it '
+                        f'after the best shift and rotation, e.g. half the image shifted '
+                        f'(default {LAYOUT_LIMIT:g}; 0 = keep them; needs recentring)')
     p.add_argument('--no-recenter', action='store_true',
                    help="don't centroid the stars: measure exactly at each frame's WCS position "
                         "(forced photometry; needs a good WCS)")
@@ -839,7 +889,7 @@ def main(argv=None):
     try:
         done = run_photstars(a.folder, star, filters=filters, date=a.date, out=a.out,
                              period=a.period, phase_zero=a.phase_zero, use=nums(a.use),
-                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans, seeing=a.seeing, n_comp=a.ncomp,
+                             exclude=nums(a.exclude), check_only=a.check, trans=a.trans, seeing=a.seeing, layout=a.layout, n_comp=a.ncomp,
                              show_plots=False, combine='sum' if a.plainsum else COMBINE,
                              recenter=not a.no_recenter, fixed_aperture=a.aperture, verbose=a.verbose,
                              simbad=a.simbad, coords=coords)

@@ -53,7 +53,7 @@ AN_I = 15            # sky annulus at least AN_I-AN_O px (inner edge also at lea
 AN_O = 25
 ZMAG_KEY = 'ZMAG'
 ZMAGERR_KEY = 'ZMAGERR'
-GENERIC_ZP = {'g': 22.9, 'r': 22.3, 'i': 21.3}   # used only when a header has no ZMAG
+GENERIC_ZP = {'g': 22.85, 'r': 22.2, 'i': 21.15}   # used only when a header has no ZMAG
 GENERIC_ZP_ERR = 0.3
 IMAGE_ENDINGS = ('.fts.fz', '.fits.fz', '.fit.fz', '.fts', '.fits', '.fit')
 

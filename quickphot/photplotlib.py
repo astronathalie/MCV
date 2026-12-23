@@ -45,7 +45,7 @@ from astroquery.simbad import Simbad
 # Rough zero points for the RLMT 0.5 m (mag giving 1 e-/s, no airmass correction),
 # used only when an image header has no ZMAG. Estimated from the AB photon flux,
 # ~1400 cm^2 collecting area and ~45% total throughput; good to roughly +/-0.3 mag.
-GENERIC_ZP = {'g': 22.9, 'r': 22.3, 'i': 21.3}
+GENERIC_ZP = {'g': 22.85, 'r': 22.2, 'i': 21.15}
 GENERIC_ZP_ERR = 0.3
 
 RESULT_COLUMNS = ['name', 'file', 'filter', 'Julian_Date', 'BJD_TDB', 'mag', 'mag_error',
